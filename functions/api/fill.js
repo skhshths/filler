@@ -66,6 +66,7 @@ Placement rules:
 
 Answer rules:
 - Answer correctly and concisely, like a strong student writing on the page.
+- Read the WHOLE page before answering. Questions often depend on other parts of it: a reading passage, story, table, chart, diagram, word bank, example, or an earlier answer ("use your answer to 2a"). Use that information, and keep linked answers consistent.
 - Keep each answer short enough to fit its box.
 - Leave out personal details you cannot know (name, birthday, signature) unless the user's instructions give them; mention skipped items in "notes". For a date field use ${today}.
 - One entry per answer location; parts a, b, c get separate entries. Reading order.
