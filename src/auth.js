@@ -18,19 +18,17 @@ async function same(a, b) {
   return diff === 0;
 }
 
-/** @returns {Promise<"ok"|"kill"|"release"|"bad"|"unconfigured">} */
+/** @returns {Promise<"ok"|"kill"|"bad"|"unconfigured">} */
 export async function checkPassword(env, given) {
   if (!env.APP_PASSWORD) return "unconfigured";
   const pw = typeof given === "string" ? given : "";
   // Always run every comparison so timing is the same for every outcome.
-  const [isApp, isKill, isRelease] = await Promise.all([
+  const [isApp, isKill] = await Promise.all([
     same(pw, env.APP_PASSWORD),
     env.KILL_PASSWORD ? same(pw, env.KILL_PASSWORD) : Promise.resolve(false),
-    env.RESET_PASSWORD ? same(pw, env.RESET_PASSWORD) : Promise.resolve(false),
   ]);
   if (isKill) return "kill";
   if (isApp) return "ok";
-  if (isRelease) return "release";
   return "bad";
 }
 

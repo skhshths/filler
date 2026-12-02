@@ -1,14 +1,11 @@
 // Server-side state, kept in one Durable Object ("Guard"):
 //   - daily page cap (resets 00:00 UTC, same time as the free AI allowance)
-//   - one device at a time (the first device to unlock owns the app)
 //   - the job queue: pages are filled here, in the background, so closing
 //     the app doesn't stop or lose them. Results wait until the app collects
 //     them (and are deleted after 24 hours or by the kill password).
 //
 // Settings (Cloudflare → Settings → Variables and Secrets):
 //   DAILY_PAGE_LIMIT  default 20; 0 = no cap
-//   SINGLE_DEVICE     default on; "0" turns the one-device rule off
-//   RESET_PASSWORD    optional secret; frees the device lock
 
 import { runAI } from "./ai.js";
 
@@ -30,17 +27,11 @@ export class Guard {
     return new Response(JSON.stringify(result), { headers: { "content-type": "application/json" } });
   }
 
-  // ---------- usage + device ----------
+  // ---------- daily usage ----------
   async usage(limit) {
     const day = await this.storage.get("day");
     const used = day === today() ? (await this.storage.get("used")) || 0 : 0;
     return { used, limit, remaining: limit > 0 ? Math.max(0, limit - used) : null };
-  }
-
-  async deviceOk(device, single) {
-    if (!single) return true;
-    const owner = await this.storage.get("device");
-    return !owner || owner === device;
   }
 
   async reserve(limit) {
@@ -56,41 +47,29 @@ export class Guard {
   }
 
   // ---------- requests from the Worker ----------
-  async handle({ op, device, limit = 0, single = true, jobId, payload }) {
+  async handle({ op, limit = 0, jobId, payload }) {
     switch (op) {
-      case "unlock": {
-        if (!device) return { ok: false, reason: "no-device" };
-        if (!(await this.deviceOk(device, single))) return { ok: false, reason: "other-device" };
-        if (single) await this.storage.put("device", device);
+      case "usage":
         return { ok: true, ...(await this.usage(limit)) };
-      }
-      case "release": {
-        await this.storage.delete("device");
-        return { ok: true };
-      }
-      case "reserve": {
-        if (!(await this.deviceOk(device, single))) return { ok: false, reason: "other-device" };
+      case "reserve":
         return this.reserve(limit);
-      }
       case "refund": {
         await this.refund(limit);
         return { ok: true, ...(await this.usage(limit)) };
       }
       case "enqueue": {
-        if (!(await this.deviceOk(device, single))) return { ok: false, reason: "other-device" };
         if (!jobId) return { ok: false, reason: "bad-job" };
         const existing = await this.storage.get(`job:${jobId}`);
         if (existing) return { ok: true, status: existing.status, ...(await this.usage(limit)) }; // retried request
         const slot = await this.reserve(limit);
         if (!slot.ok) return slot;
-        await this.storage.put(`job:${jobId}`, { id: jobId, device, status: "queued", payload, created: Date.now(), limit });
+        await this.storage.put(`job:${jobId}`, { id: jobId, status: "queued", payload, created: Date.now(), limit });
         await this.wake();
         return { ok: true, status: "queued", ...slot };
       }
       case "job": {
         const job = await this.storage.get(`job:${jobId}`);
         if (!job) return { ok: false, reason: "missing" };
-        if (single && job.device !== device) return { ok: false, reason: "other-device" };
         return {
           ok: true,
           status: job.status,
@@ -176,14 +155,11 @@ export class Guard {
 
 export function limitsFrom(env) {
   const n = parseInt(env.DAILY_PAGE_LIMIT ?? "20", 10);
-  return {
-    limit: Number.isFinite(n) && n >= 0 ? n : 20,
-    single: env.SINGLE_DEVICE !== "0",
-  };
+  return { limit: Number.isFinite(n) && n >= 0 ? n : 20 };
 }
 
 // Calls the Guard. Without the GUARD binding the background queue can't run.
-export async function guard(env, op, device, extra = {}) {
+export async function guard(env, op, extra = {}) {
   if (!env.GUARD) {
     if (["enqueue", "job"].includes(op)) return { ok: false, reason: "no-guard" };
     return { ok: true, used: 0, limit: 0, remaining: null, disabled: true };
@@ -191,7 +167,7 @@ export async function guard(env, op, device, extra = {}) {
   const stub = env.GUARD.get(env.GUARD.idFromName("global"));
   const res = await stub.fetch("https://guard/", {
     method: "POST",
-    body: JSON.stringify({ op, device, ...limitsFrom(env), ...extra }),
+    body: JSON.stringify({ op, ...limitsFrom(env), ...extra }),
   });
   return res.json();
 }

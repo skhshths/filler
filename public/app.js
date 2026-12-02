@@ -39,17 +39,6 @@ const prefs = {
   set(k, v) { try { localStorage.setItem("pf." + k, v); } catch { /* ignore */ } },
 };
 
-// ---------- Device ID (for the one-device rule) ----------
-// A random ID for this browser. The kill password deletes it along with
-// everything else, and the server frees the device lock at the same time.
-const deviceId = (() => {
-  try {
-    let id = localStorage.getItem("pf.device");
-    if (!id) { id = crypto.randomUUID(); localStorage.setItem("pf.device", id); }
-    return id;
-  } catch { return crypto.randomUUID(); }
-})();
-
 // ---------- Lock screen ----------
 // The password is checked by the server (Cloudflare secret), never here.
 // It is kept only in memory, so reloading the page locks the app again.
@@ -70,7 +59,7 @@ lockForm.onsubmit = async (e) => {
   try {
     res = await fetch("/api/unlock", {
       method: "POST",
-      headers: { "content-type": "application/json", "x-device-id": deviceId },
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({ password }),
     });
     data = await res.json().catch(() => ({}));
@@ -84,7 +73,7 @@ lockForm.onsubmit = async (e) => {
   if (res?.ok && data.ok) return unlock(password, data);
 
   lockMsg.textContent = data.error || "Wrong password.";
-  lockMsg.classList.toggle("info", Boolean(data.released));
+  lockMsg.classList.remove("info");
   lockForm.classList.remove("shake");
   void lockForm.offsetWidth;
   lockForm.classList.add("shake");
@@ -474,7 +463,7 @@ function readyToSend(page) {
 const api = (path, body) =>
   fetch(path, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-app-password": appPassword, "x-device-id": deviceId },
+    headers: { "content-type": "application/json", "x-app-password": appPassword },
     body: JSON.stringify(body),
   }).then(async (res) => ({ res, data: await res.json().catch(() => ({ error: `Server error (${res.status}).` })) }));
 

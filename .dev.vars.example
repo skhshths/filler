@@ -3,4 +3,7 @@ APP_PASSWORD=change-me
 KILL_PASSWORD=change-me-too
 # MOCK=1 returns sample answers without calling any AI.
 MOCK=1
+DAILY_PAGE_LIMIT=20
+IDLE_LOCK_MINUTES=5
+MAX_PAGES_PER_UPLOAD=5
 # OLLAMA_URL=http://localhost:11434

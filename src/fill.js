@@ -1,7 +1,7 @@
 // POST /api/fill  – adds a page to the background queue and returns at once.
 // Body (JSON): { jobId, image: <base64 JPEG>, instructions?, previousPages? }
 //          or  { jobId, kind: "ask", image, question, pageAnswers? }  (your own question)
-// Headers: x-app-password, x-device-id
+// Header: x-app-password
 // The page is filled by the Durable Object (src/guard.js) even if the app is
 // closed; the app collects the result with POST /api/job.
 import { checkPassword, json, penalty } from "./auth.js";
@@ -21,7 +21,6 @@ export async function requireAuth(request, env) {
 }
 
 export function guardError(g) {
-  if (g.reason === "other-device") return json({ error: "This app is being used on another device." }, 423);
   if (g.reason === "limit") return json({ error: `Daily limit reached (${g.limit} pages). It resets at 00:00 UTC.`, ...usage(g) }, 429);
   if (g.reason === "missing") return json({ error: "This page's result has expired or was deleted. Press Re-run." }, 404);
   if (g.reason === "no-guard") return json({ error: "Server is missing the GUARD Durable Object (see wrangler.toml)." }, 500);
@@ -38,7 +37,6 @@ export async function onRequestPost({ request, env }) {
   if (typeof image !== "string" || !image) return json({ error: "Missing image." }, 400);
   if (image.length > MAX_IMAGE_CHARS) return json({ error: "Image is too large. Try a smaller photo." }, 413);
 
-  const device = request.headers.get("x-device-id") || "";
   let payload;
   if (kind === "ask") {
     // "Ask about this page": the user's own question.
@@ -53,7 +51,7 @@ export async function onRequestPost({ request, env }) {
       previousPages: Array.isArray(previousPages) ? previousPages.slice(-10) : [],
     };
   }
-  const g = await guard(env, "enqueue", device, { jobId, payload });
+  const g = await guard(env, "enqueue", { jobId, payload });
   if (!g.ok) return guardError(g);
   return json({ jobId, status: g.status, ...usage(g) }, 202);
 }

@@ -6,7 +6,7 @@ Upload photos or scans of pages with questions (worksheets, homework, quizzes, f
 - **Multi-page:** pages uploaded together can be linked, so page 3 can use the reading passage from page 1.
 - **Never lose a page:** pages are saved on your device as soon as you add them, and the server keeps filling them even if you close the app. Reopen it and they're there.
 - **Ask about this page:** type your own question under any page. The AI answers from the page, and **Add to page** writes the Q&A onto the bottom of the page.
-- **Locked down:** password lock, a **kill password** that wipes the app and shows a fake error, **one device at a time**, a **daily page limit**, **auto-lock** when idle, and a **max pages per upload**.
+- **Locked down:** password lock, a **kill password** that wipes the app and shows a fake error, a **daily page limit**, **auto-lock** when idle, and a **max pages per upload**.
 - **Hosting:** one Cloudflare Worker (free plan) serving the website plus a small API.
 
 ---
@@ -34,10 +34,10 @@ Upload photos or scans of pages with questions (worksheets, homework, quizzes, f
 ```
 Browser (public/)                               Cloudflare Worker (src/)
 ─────────────────                               ────────────────────────
-Lock screen ── password + device ID ──────────▶ /api/unlock  secrets, one-device rule, pages left today
+Lock screen ── password ──────────────────────▶ /api/unlock  checks secrets, returns pages left today
 Add pages → saved in this browser (IndexedDB)
 Shrink each to ≤1568 px JPEG
- + summaries of earlier linked pages ─────────▶ /api/fill    password + device check, reserve 1 page
+ + summaries of earlier linked pages ─────────▶ /api/fill    password check, reserve 1 page
    (or your own question about a page)                       of today's cap, put the job in the queue
                                                                    │
                                                 Guard (Durable Object) ◀┘
@@ -50,7 +50,7 @@ Download PNG (made in the browser)
 
 - For each question the AI returns the answer, a box for where to write it, and how to mark it: **write**, **check** a box, or **circle** an option.
 - **Your pages live in your browser** (IndexedDB) and are saved after every change.
-- **The server only keeps** a queued page until it's filled, and the result until the app collects it. Each is then deleted, and anything left is deleted after 24 hours. Besides that, it remembers only a page counter and one device ID.
+- **The server only keeps** a queued page until it's filled, and the result until the app collects it. Each is then deleted, and anything left is deleted after 24 hours. Besides that, it remembers only today's page counter.
 - Text shrinks and wraps to fit each box. One-line answers sit on the blank line.
 
 ---
@@ -72,7 +72,7 @@ If you already created the Worker from this repo (**Workers & Pages → Create �
 `wrangler.toml` sets up three things automatically on deploy:
 - **Static assets:** the website in `public/`
 - **Workers AI** binding `AI`: the free AI
-- **Durable Object** `Guard`: the daily cap and the one-device rule, created on first deploy
+- **Durable Object** `Guard`: the background queue and the daily cap, created on first deploy
 
 ### 2. Add the passwords as encrypted secrets
 
@@ -84,7 +84,6 @@ Your Worker → **Settings → Variables and Secrets → Add**, choose **Type: S
 |---|---|---|
 | `APP_PASSWORD` | `1234` | Unlocks the app (required) |
 | `KILL_PASSWORD` | `0000` | Wipes the app and shows a fake error |
-| `RESET_PASSWORD` | *(pick one)* | Frees the one-device lock so you can switch devices |
 
 Saving secrets in the dashboard takes effect right away. If it doesn't, redeploy.
 
@@ -169,10 +168,9 @@ Under every page there's an **Ask about this page** box.
 
 | Typed on the lock screen | Result |
 |---|---|
-| `APP_PASSWORD` | Unlocks (if this device is allowed). |
+| `APP_PASSWORD` | Unlocks. Any number of devices can use the app at once. |
 | Wrong password | "Wrong password." after ~1.2 s delay. |
-| `KILL_PASSWORD` | Wipes the app, frees the device lock, shows a fake **"Internal Server Error"** page. |
-| `RESET_PASSWORD` | "Device lock cleared." Then enter `APP_PASSWORD` on the device you want. |
+| `KILL_PASSWORD` | Wipes the app and shows a fake **"Internal Server Error"** page. |
 
 - Passwords are **encrypted Cloudflare secrets**. They are not in the HTML, the JavaScript or this repo.
 - The server checks the password on **every** AI request, not just at unlock. Skipping the lock screen gets nothing.
@@ -183,20 +181,13 @@ Under every page there's an **Ask about this page** box.
 ### Kill password: what's deleted
 
 - **all saved pages**: images, answers, edits and questions (IndexedDB)
-- everything in memory, saved settings and instructions, the device ID (`localStorage`, `sessionStorage`)
+- everything in memory, plus saved settings and instructions (`localStorage`, `sessionStorage`)
 - site caches and service workers for this site
-- **on the server:** every queued page and uncollected result, plus the device lock (so the app isn't stuck on a dead device)
+- **on the server:** every queued page and uncollected result
+
+With several devices: the kill password wipes the device it's typed on, plus the server queue (everyone's pages still being filled). Pages already saved on other devices stay there. Use the kill password on each device to wipe it.
 
 It responds with the same delay as a wrong guess. **It can't delete:** PNGs already in your Downloads folder, your browser history, or Cloudflare's request logs.
-
-### One device at a time
-
-The **first device to unlock owns the app**. Any other device gets *"This app is already being used on another device."*, even with the right password, and can't run the AI.
-
-To switch devices, type `RESET_PASSWORD` on the new device, then `APP_PASSWORD`. Using the kill password also frees the lock.
-
-- A "device" here means one **browser** on one device. Clearing site data or using a private window counts as a new device. Use `RESET_PASSWORD` if you get locked out.
-- Turn the rule off with `SINGLE_DEVICE = 0`.
 
 ### Daily page limit
 
@@ -256,9 +247,7 @@ Worker → **Settings → Variables and Secrets**.
 |---|---|---|---|
 | `APP_PASSWORD` | **Secret** | *(required)* | Unlock password. |
 | `KILL_PASSWORD` | **Secret** | off | Wipe + fake error. |
-| `RESET_PASSWORD` | **Secret** | off | Frees the one-device lock. |
 | `DAILY_PAGE_LIMIT` | Text | `20` | Pages per day (UTC). `0` = unlimited. |
-| `SINGLE_DEVICE` | Text | on | `0` allows any number of devices. |
 | `IDLE_LOCK_MINUTES` | Text | `5` | Auto-lock after this many idle minutes. `0` = off. |
 | `MAX_PAGES_PER_UPLOAD` | Text | `5` | Max pages per upload. `0` = unlimited. |
 | `AI_MODEL` | Text | `@cf/meta/llama-4-scout-17b-16e-instruct` | Workers AI model. |
@@ -298,7 +287,7 @@ npm run dev
 npm test
 ```
 
-There are 23 tests. They cover: the password, kill and reset flows; the password check on every request; the **background queue** (filled with no browser connected, collected later, deleted after collection, no double charge on resend, stuck jobs retried, 24-hour cleanup, kill deletes queued pages, other devices can't read results); Workers AI and Ollama responses; coordinate scale detection; the JSON-mode retry; the daily-allowance message and refund; bad AI output; earlier-page context; **ask about this page** (with Workers AI and Ollama, and validation); the one-device rule; the daily cap; and the idle and upload settings.
+There are 21 tests. They cover: the password and kill flows; the password check on every request; the **background queue** (filled with no browser connected, collected later, deleted after collection, no double charge on resend, stuck jobs retried, 24-hour cleanup, kill deletes queued pages); Workers AI and Ollama responses; coordinate scale detection; the JSON-mode retry; the daily-allowance message and refund; bad AI output; earlier-page context; **ask about this page** (with Workers AI and Ollama, and validation); several devices at once; the daily cap; and the idle and upload settings.
 
 **Deploy from your computer** (instead of Git):
 
@@ -314,7 +303,7 @@ npm run deploy
 public/               the website (served as static assets)
   index.html          lock screen, upload panel, editor template
   styles.css          layout, light/dark, lock screen
-  app.js              unlock / kill wipe / auto-lock, device ID, usage counter,
+  app.js              unlock / kill wipe / auto-lock, usage counter,
                       saved pages (IndexedDB), job submit + polling + resume,
                       linked multi-page runs, ask about this page,
                       canvas editor, PNG export
@@ -324,7 +313,7 @@ src/                  the Worker (server side)
   fill.js             POST /api/fill: checks, then queues a page or a question
   job.js              POST /api/job: status / result / delete of a queued job
   ai.js               the AI step: Workers AI or Ollama, prompts, answer clean-up
-  guard.js            Durable Object: background queue, daily cap, one-device lock
+  guard.js            Durable Object: background queue, daily cap
   auth.js             constant-time password checks
 test/fill.test.js     automated tests
 wrangler.toml         Worker config: assets, AI, Durable Object
@@ -340,7 +329,6 @@ wrangler.toml         Worker config: assets, AI, Durable Object
 | Build: "Could not detect a directory containing static files" | The build used a branch without this code, or an old `wrangler.toml`. Make sure the production branch is `main` and contains `public/` and `wrangler.toml`. |
 | Build warns the Worker name doesn't match | Change `name = "filler"` in `wrangler.toml` to your Worker's name. |
 | "This site isn't set up yet…" | Add the `APP_PASSWORD` secret. |
-| "This app is already being used on another device." | Type `RESET_PASSWORD`, then `APP_PASSWORD`. Or set `SINGLE_DEVICE = 0`. |
 | "Daily limit reached" | Wait for 00:00 UTC, or raise `DAILY_PAGE_LIMIT`. |
 | "Today's free AI allowance is used up" | Cloudflare's free AI quota is spent. Wait for 00:00 UTC, or use Ollama. |
 | Badge says **AI not connected** | The `[ai]` binding is missing. Check `wrangler.toml` and redeploy. |

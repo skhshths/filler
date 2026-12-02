@@ -44,7 +44,7 @@ const call = async (fn, env, body, headers) => {
   const res = await fn({ request: req(body, headers), env });
   return { status: res.status, data: await res.json() };
 };
-const H = { "x-app-password": "test-pass", "x-device-id": "dev-A" };
+const H = { "x-app-password": "test-pass" };
 let n = 0;
 const newJob = () => `job-${++n}-xxxxxxxx`;
 const IMG = { image: "aGVsbG8=" };
@@ -85,9 +85,9 @@ await test("unlock: right, wrong, kill, unconfigured", async () => {
 
 await test("fill and job: reject missing or wrong password", async () => {
   const { env } = makeEnv();
-  assert.equal((await call(fill, env, { jobId: newJob(), ...IMG }, { "x-device-id": "dev-A" })).status, 401);
+  assert.equal((await call(fill, env, { jobId: newJob(), ...IMG }, {})).status, 401);
   assert.equal((await call(fill, env, { jobId: newJob(), ...IMG }, { ...H, "x-app-password": "test-kill" })).status, 401);
-  assert.equal((await call(job, env, { jobId: "abc" }, { "x-device-id": "dev-A" })).status, 401);
+  assert.equal((await call(job, env, { jobId: "abc" }, {})).status, 401);
 });
 
 // ---------- background queue ----------
@@ -152,15 +152,6 @@ await test("queue: kill password deletes every queued page and result", async ()
   assert.equal([...g.data.keys()].filter((k) => k.startsWith("job:")).length, 2);
   await call(unlock, env, { password: "test-kill" }, H);
   assert.equal([...g.data.keys()].filter((k) => k.startsWith("job:")).length, 0);
-});
-
-await test("queue: other device can't read results", async () => {
-  const { env, g } = makeEnv({ MOCK: "1" });
-  await call(unlock, env, { password: "test-pass" }, H);
-  const jobId = newJob();
-  await call(fill, env, { jobId, ...IMG }, H);
-  await g.runAlarm();
-  assert.equal((await call(job, env, { jobId }, { ...H, "x-device-id": "dev-B" })).status, 423);
 });
 
 await test("fill: rejects bad job id and oversized image", async () => {
@@ -275,28 +266,15 @@ await test("ask: works with Ollama as plain text", async () => {
 });
 
 // ---------- limits ----------
-await test("limits: one device at a time, reset and kill free it", async () => {
-  const { env } = makeEnv({ RESET_PASSWORD: "test-reset", AI: {} });
-  const a = { "x-device-id": "device-A" }, b = { "x-device-id": "device-B" };
+await test("several devices can use the app at the same time", async () => {
+  const { env, g } = makeEnv({ MOCK: "1" });
+  const a = { ...H, "x-device-id": "phone" }, b = { ...H, "x-device-id": "laptop" };
   assert.equal((await call(unlock, env, { password: "test-pass" }, a)).status, 200);
-  assert.equal((await call(unlock, env, { password: "test-pass" }, a)).status, 200);
-  assert.equal((await call(unlock, env, { password: "test-pass" }, b)).status, 423);
-  const r = await call(unlock, env, { password: "test-reset" }, b);
-  assert.equal(r.status, 409); assert.equal(r.data.released, true);
   assert.equal((await call(unlock, env, { password: "test-pass" }, b)).status, 200);
-  assert.equal((await call(unlock, env, { password: "test-pass" }, a)).status, 423);
-  assert.equal((await call(unlock, env, { password: "test-kill" }, b)).status, 500);
-  assert.equal((await call(unlock, env, { password: "test-pass" }, a)).status, 200);
-  assert.equal((await call(unlock, makeEnv().env, { password: "test-reset" }, a)).status, 401);
+  const r1 = await fillAndWait(env, g, IMG, a), r2 = await fillAndWait(env, g, IMG, b);
+  assert.equal(r1.data.status, "done"); assert.equal(r2.data.status, "done");
 });
-
-await test("limits: SINGLE_DEVICE=0 allows many devices", async () => {
-  const { env } = makeEnv({ SINGLE_DEVICE: "0" });
-  assert.equal((await call(unlock, env, { password: "test-pass" }, { "x-device-id": "A" })).status, 200);
-  assert.equal((await call(unlock, env, { password: "test-pass" }, { "x-device-id": "B" })).status, 200);
-});
-
-await test("limits: daily cap, failed pages refunded, other device blocked", async () => {
+await test("limits: daily cap, failed pages refunded", async () => {
   const { env, g } = makeEnv({ DAILY_PAGE_LIMIT: "2" });
   const u = await call(unlock, env, { password: "test-pass" }, H);
   assert.deepEqual([u.data.used, u.data.limit, u.data.remaining], [0, 2, 2]);
@@ -308,7 +286,6 @@ await test("limits: daily cap, failed pages refunded, other device blocked", asy
   const capped = await call(fill, env, { jobId: newJob(), ...IMG }, H);
   assert.equal(capped.status, 429); assert.match(capped.data.error, /Daily limit reached \(2 pages\)/);
   assert.equal(env.AI.calls.length, 2, "AI not called once the cap is hit");
-  assert.equal((await call(fill, env, { jobId: newJob(), ...IMG }, { ...H, "x-device-id": "dev-B" })).status, 423);
 });
 
 await test("limits: unlock returns idle and upload settings", async () => {

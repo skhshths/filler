@@ -10,12 +10,11 @@ export async function onRequestPost({ request, env }) {
   if (denied) return denied;
   const { jobId, ack } = (await request.json().catch(() => null)) ?? {};
   if (typeof jobId !== "string" || !jobId) return json({ error: "Missing job id." }, 400);
-  const device = request.headers.get("x-device-id") || "";
 
-  const g = await guard(env, "job", device, { jobId });
+  const g = await guard(env, "job", { jobId });
   if (!g.ok) return guardError(g);
   if (ack) {
-    await guard(env, "ack", device, { jobId });
+    await guard(env, "ack", { jobId });
     return json({ ok: true });
   }
   return json({ jobId, status: g.status, result: g.result, error: g.error, errorStatus: g.errorStatus, ...usage(g) });

@@ -5,7 +5,7 @@ import { onRequestPost as fill } from "./fill.js";
 import { onRequestPost as unlock } from "./unlock.js";
 import { onRequestPost as job } from "./job.js";
 
-// Durable Object class for the daily page cap and one-device rule.
+// Durable Object class for the background queue and daily page cap.
 export { Guard } from "./guard.js";
 
 const routes = { "/api/fill": fill, "/api/job": job, "/api/unlock": unlock };
