@@ -4,6 +4,8 @@ Upload photos or scans of pages with questions (worksheets, homework, quizzes, f
 
 - **Free AI:** **Cloudflare Workers AI** (Meta Llama 4 Scout, a model that can read images). It needs no API key and no credit card. **Ollama** on your own computer is also supported.
 - **Multi-page:** pages uploaded together can be linked, so page 3 can use the reading passage from page 1.
+- **Never lose a page:** pages are saved on your device as soon as you add them, and the server keeps filling them even if you close the app. Reopen it and they're there.
+- **Ask about this page:** type your own question under any page. The AI answers from the page, and **Add to page** writes the Q&A onto the bottom of the page.
 - **Locked down:** password lock, a **kill password** that wipes the app and shows a fake error, **one device at a time**, a **daily page limit**, **auto-lock** when idle, and a **max pages per upload**.
 - **Hosting:** one Cloudflare Worker (free plan) serving the website plus a small API.
 
@@ -15,13 +17,15 @@ Upload photos or scans of pages with questions (worksheets, homework, quizzes, f
 2. [Deploy to Cloudflare](#deploy-to-cloudflare)
 3. [Using the app](#using-the-app)
 4. [Multi-page worksheets](#multi-page-worksheets)
-5. [Security and limits](#security-and-limits)
-6. [Free AI limits and accuracy](#free-ai-limits-and-accuracy)
-7. [Optional: Ollama on your own computer](#optional-ollama-on-your-own-computer)
-8. [Settings reference](#settings-reference)
-9. [Run and test locally](#run-and-test-locally)
-10. [Project structure](#project-structure)
-11. [Troubleshooting](#troubleshooting)
+5. [Saved pages and closing the app](#saved-pages-and-closing-the-app)
+6. [Ask about this page](#ask-about-this-page)
+7. [Security and limits](#security-and-limits)
+8. [Free AI limits and accuracy](#free-ai-limits-and-accuracy)
+9. [Optional: Ollama on your own computer](#optional-ollama-on-your-own-computer)
+10. [Settings reference](#settings-reference)
+11. [Run and test locally](#run-and-test-locally)
+12. [Project structure](#project-structure)
+13. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -30,23 +34,23 @@ Upload photos or scans of pages with questions (worksheets, homework, quizzes, f
 ```
 Browser (public/)                               Cloudflare Worker (src/)
 ─────────────────                               ────────────────────────
-Lock screen ── password + device ID ──────────▶ /api/unlock  checks secrets, one-device rule,
-                                                             returns pages left today
-Pick / paste / photograph pages (max N)
+Lock screen ── password + device ID ──────────▶ /api/unlock  secrets, one-device rule, pages left today
+Add pages → saved in this browser (IndexedDB)
 Shrink each to ≤1568 px JPEG
- + summaries of earlier linked pages ─────────▶ /api/fill    checks password + device,
-                                                             reserves 1 page of today's cap,
-                                                             asks the AI for answers + boxes,
-                                                             refunds the page if it fails
-Canvas editor ◀── answers, boxes, page summary
-  draw text / ✓ / ◯ · drag · resize · edit
+ + summaries of earlier linked pages ─────────▶ /api/fill    password + device check, reserve 1 page
+   (or your own question about a page)                       of today's cap, put the job in the queue
+                                                                   │
+                                                Guard (Durable Object) ◀┘
+                                                  background queue: runs the AI (Workers AI / Ollama)
+                                                  even with the app closed; refunds failed pages
+Every 3 s: "is it done?" ─────────────────────▶ /api/job     result → saved in the browser → deleted
+Canvas editor: draw text / ✓ / ◯ · drag · resize · edit                     from the server
 Download PNG (made in the browser)
-
-Guard (Durable Object): remembers today's page count and which device owns the app.
 ```
 
 - For each question the AI returns the answer, a box for where to write it, and how to mark it: **write**, **check** a box, or **circle** an option.
-- Images and answers are **never stored on the server**. The only server memory is a page counter and one device ID.
+- **Your pages live in your browser** (IndexedDB) and are saved after every change.
+- **The server only keeps** a queued page until it's filled, and the result until the app collects it. Each is then deleted, and anything left is deleted after 24 hours. Besides that, it remembers only a page counter and one device ID.
 - Text shrinks and wraps to fit each box. One-line answers sit on the blank line.
 
 ---
@@ -109,7 +113,9 @@ Add plain variables (Type: **Text**) to change the defaults. See [Settings refer
    - **Double-click** empty space or use **+ Add answer**. Press **Delete** or click 🗑 to remove one.
    - Confidence tags (high / medium / low) show what to double-check.
 7. Pick a **writing style** (two handwriting fonts, typed, typewriter) and **ink colour**.
-8. **Download PNG**, or **Download all**. The blue editing boxes aren't in the download.
+8. **Ask about this page** (box under each page): type any question, e.g. *"explain question 3 step by step"* or *"is my answer to 2 right?"*, and press **Ask** or Enter. See [Ask about this page](#ask-about-this-page).
+9. **Download PNG**, or **Download all**. The blue editing boxes aren't in the download.
+10. **Remove** deletes a page from this device. **Remove all pages** clears them all.
 
 ---
 
@@ -128,6 +134,32 @@ When you upload 2 or more pages together, a checkbox appears: **"Pages are conne
 - Later pages get a **summary**, not the earlier image. A question needing the exact wording of a long passage may miss details. Paste the passage into **Instructions** for those.
 - Same-page context (a passage and its questions on one page) always works best, because the AI sees the whole page at once.
 - Only the most recent ~6,000 characters of earlier-page context are sent, to keep within the free allowance.
+
+---
+
+## Saved pages and closing the app
+
+You can close the tab, lock your phone, or lose connection at any point:
+
+- **Every page is saved in this browser** the moment you click Fill, including the image, answers, your edits, and your questions. Edits save half a second after you stop typing or dragging.
+- **Filling continues on the server** while the app is closed. When you reopen and unlock, finished pages appear straight away and anything still running carries on. Nothing is re-sent or charged twice.
+- **Linked pages** that were waiting for earlier pages get sent automatically when you reopen.
+- Results not collected within **24 hours** are deleted from the server. Press **Re-run** on that page.
+- Saved pages stay until you **Remove** them or use the kill password. They're stored only in **this browser on this device**: another browser or device won't see them, and clearing this site's data deletes them.
+- Saved pages are stored unencrypted in the browser. Someone with full access to your unlocked device and the browser's developer tools could read them. The kill password deletes them.
+
+---
+
+## Ask about this page
+
+Under every page there's an **Ask about this page** box.
+
+- Ask anything about that page, for example *"Explain question 3 step by step"*, *"Is my answer to 2 right?"*, or *"What does the passage say about Mia?"*.
+- The AI sees the page image **and the answers currently on it**, so it can check them.
+- Answers appear below the box. Like everything else, they're saved and keep going if you close the app.
+- **Add to page** writes `Q: … A: …` in a box at the **bottom of the page**. Several stack upward. Drag, resize or edit it like any answer. It's included in the PNG.
+- Delete a question with ×. **Ask again** retries one that failed.
+- **Each question counts as 1 page** toward the daily limit, since it uses the free AI the same way.
 
 ---
 
@@ -150,12 +182,12 @@ When you upload 2 or more pages together, a checkbox appears: **"Pages are conne
 
 ### Kill password: what's deleted
 
-- uploaded images, filled pages and answers in memory
-- saved settings and instructions, the device ID (`localStorage`, `sessionStorage`)
-- site caches, IndexedDB and service workers for this site
-- the device lock on the server, so the app isn't stuck on a dead device
+- **all saved pages**: images, answers, edits and questions (IndexedDB)
+- everything in memory, saved settings and instructions, the device ID (`localStorage`, `sessionStorage`)
+- site caches and service workers for this site
+- **on the server:** every queued page and uncollected result, plus the device lock (so the app isn't stuck on a dead device)
 
-It responds with the same delay as a wrong guess. **It can't delete:** PNGs already in your Downloads folder, your browser history, or Cloudflare's request logs. The server stores no images or answers, so there's nothing else to delete.
+It responds with the same delay as a wrong guess. **It can't delete:** PNGs already in your Downloads folder, your browser history, or Cloudflare's request logs.
 
 ### One device at a time
 
@@ -168,7 +200,7 @@ To switch devices, type `RESET_PASSWORD` on the new device, then `APP_PASSWORD`.
 
 ### Daily page limit
 
-Default **20 pages per day**, resetting at **00:00 UTC** (the same time as the free AI allowance). The top bar shows what's left and turns red when low. A page only counts if the AI succeeds. Failed pages are refunded. Change it with `DAILY_PAGE_LIMIT` (`0` = no cap).
+Default **20 pages per day**, resetting at **00:00 UTC** (the same time as the free AI allowance). The top bar shows what's left and turns red when low. Each filled page and each **Ask about this page** question counts as 1. Only successful ones count; failures are refunded. Change it with `DAILY_PAGE_LIMIT` (`0` = no cap).
 
 ### Auto-lock
 
@@ -233,6 +265,7 @@ Worker → **Settings → Variables and Secrets**.
 | `OLLAMA_URL` | Text | off | Use Ollama at this address instead. |
 | `OLLAMA_MODEL` | Text | `qwen2.5vl:7b` | Ollama model. |
 | `MOCK` | Text | off | `1` = sample answers, no AI (for testing). |
+| `MOCK_DELAY_MS` | Text | `0` | Testing only: how long mock answers take. |
 
 Bindings (`AI`, `ASSETS`, `GUARD`) come from `wrangler.toml`. You don't add them by hand.
 
@@ -265,7 +298,7 @@ npm run dev
 npm test
 ```
 
-There are 14 tests. They cover: the password, kill and reset flows; the password check on every AI call; Workers AI and Ollama responses; coordinate scale detection; the JSON-mode retry; the daily-allowance message; bad AI output; passing earlier pages and summaries; the one-device rule (including reset and kill freeing it, and `SINGLE_DEVICE=0`); the daily cap, including refunds and not calling the AI once capped; and the idle and upload settings.
+There are 23 tests. They cover: the password, kill and reset flows; the password check on every request; the **background queue** (filled with no browser connected, collected later, deleted after collection, no double charge on resend, stuck jobs retried, 24-hour cleanup, kill deletes queued pages, other devices can't read results); Workers AI and Ollama responses; coordinate scale detection; the JSON-mode retry; the daily-allowance message and refund; bad AI output; earlier-page context; **ask about this page** (with Workers AI and Ollama, and validation); the one-device rule; the daily cap; and the idle and upload settings.
 
 **Deploy from your computer** (instead of Git):
 
@@ -282,13 +315,16 @@ public/               the website (served as static assets)
   index.html          lock screen, upload panel, editor template
   styles.css          layout, light/dark, lock screen
   app.js              unlock / kill wipe / auto-lock, device ID, usage counter,
-                      upload queue + cap, linked multi-page runs,
+                      saved pages (IndexedDB), job submit + polling + resume,
+                      linked multi-page runs, ask about this page,
                       canvas editor, PNG export
 src/                  the Worker (server side)
   worker.js           entry point: routes /api/*, serves public/
   unlock.js           POST /api/unlock
-  fill.js             POST /api/fill: Workers AI or Ollama, earlier-page context
-  guard.js            Durable Object: daily cap + one-device lock
+  fill.js             POST /api/fill: checks, then queues a page or a question
+  job.js              POST /api/job: status / result / delete of a queued job
+  ai.js               the AI step: Workers AI or Ollama, prompts, answer clean-up
+  guard.js            Durable Object: background queue, daily cap, one-device lock
   auth.js             constant-time password checks
 test/fill.test.js     automated tests
 wrangler.toml         Worker config: assets, AI, Durable Object
@@ -310,4 +346,6 @@ wrangler.toml         Worker config: assets, AI, Durable Object
 | Badge says **AI not connected** | The `[ai]` binding is missing. Check `wrangler.toml` and redeploy. |
 | "The AI didn't return usable answers" | **Re-run**. Use a sharper, flatter photo, one page per image. |
 | Answers in the wrong spot | Drag or resize them. **Re-run** sometimes places them better. |
+| A page says its result expired | It wasn't collected within 24 hours. Press **Re-run**. |
+| Pages missing on another device or browser | Saved pages live only in the browser that made them. |
 | Secrets disappear after a Git deploy | Re-add them as **Secrets** (not Text) in the dashboard, and keep them out of `wrangler.toml`. |

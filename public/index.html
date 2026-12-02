@@ -69,6 +69,8 @@
 
       <button id="fillBtn" class="button primary" disabled>Fill pages</button>
       <button id="downloadAll" class="button secondary" hidden>Download all</button>
+      <button id="clearAll" class="button secondary" hidden>Remove all pages</button>
+      <p class="hint">Pages are saved on this device and keep being filled even if you close the app.</p>
       <p class="hint">Tip: drag an answer to move it, drag its corner to resize, double-click empty space to add one.</p>
     </aside>
 
@@ -88,6 +90,7 @@
           <p class="page-desc"></p>
         </div>
         <div class="page-actions">
+          <button class="button secondary small remove" title="Remove this page from this device">Remove</button>
           <button class="button secondary small retry">Re-run</button>
           <button class="button primary small download" disabled>Download PNG</button>
         </div>
@@ -101,6 +104,14 @@
           <p class="notes" hidden></p>
           <ol class="answer-list"></ol>
           <button class="button secondary small add">+ Add answer</button>
+          <form class="ask" autocomplete="off">
+            <label class="ask-label">Ask about this page</label>
+            <div class="ask-row">
+              <textarea class="ask-input" rows="2" maxlength="500" placeholder="e.g. Explain question 3 step by step"></textarea>
+              <button class="button primary small" type="submit">Ask</button>
+            </div>
+          </form>
+          <ol class="ask-list"></ol>
         </div>
       </div>
     </article>

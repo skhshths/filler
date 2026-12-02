@@ -22,7 +22,8 @@ export async function onRequestPost({ request, env }) {
     return json({ error: "This site isn't set up yet: the owner needs to add APP_PASSWORD in Cloudflare." }, 503);
   }
   if (result === "kill") {
-    await Promise.all([guard(env, "release").catch(() => {}), penalty()]); // same delay as a wrong guess
+    // Free the device lock and delete every queued page and result on the server.
+    await Promise.all([guard(env, "release").catch(() => {}), guard(env, "purge").catch(() => {}), penalty()]);
     return json({ error: "Internal Server Error", reset: true }, 500);
   }
   if (result === "release") {

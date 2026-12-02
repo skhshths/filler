@@ -120,3 +120,18 @@ input[type=color] { width: 32px; height: 26px; padding: 0; border: 1px solid var
 .check.linked { align-items: flex-start; font-size: .8rem; line-height: 1.35; }
 .check.linked[hidden] { display: none; }
 .check.linked input { margin-top: 2px; }
+
+/* ---------- Ask about this page ---------- */
+.ask { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--line); }
+.ask-label { font-size: .85rem; font-weight: 600; }
+.ask-row { display: flex; gap: 6px; align-items: stretch; }
+.ask-row textarea { flex: 1; resize: vertical; min-height: 40px; }
+.ask-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.ask-item { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: .88rem; display: flex; flex-direction: column; gap: 6px; }
+.ask-q { display: flex; gap: 4px; align-items: flex-start; }
+.ask-q span { flex: 1; }
+.ask-q .del { border: 0; background: none; color: var(--danger); cursor: pointer; font-size: 1.1rem; line-height: 1; }
+.ask-a { white-space: pre-wrap; color: var(--text); }
+.ask-a.error { color: var(--danger); }
+.ask-actions:empty { display: none; }
+.mini-spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; vertical-align: -2px; }
