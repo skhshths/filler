@@ -1,0 +1,15 @@
+{
+  "name": "page-filler",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Upload a page with questions; free AI answers them and types the answers onto the page.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler pages dev",
+    "test": "node test/fill.test.js",
+    "deploy": "wrangler pages deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

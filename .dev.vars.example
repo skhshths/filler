@@ -1,0 +1,6 @@
+# Copy to .dev.vars for local testing with `npm run dev` (never commit .dev.vars).
+APP_PASSWORD=change-me
+KILL_PASSWORD=change-me-too
+# MOCK=1 returns sample answers without calling any AI.
+MOCK=1
+# OLLAMA_URL=http://localhost:11434

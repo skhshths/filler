@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Page Filler</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500&family=Courier+Prime&family=Inter:wght@400;500;600&family=Patrick+Hand&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <section id="lock" class="lock">
+    <form id="lockForm" class="lock-card" autocomplete="off">
+      <h1>Page Filler</h1>
+      <label for="pw">Password</label>
+      <input id="pw" type="password" inputmode="numeric" autocomplete="off" required autofocus />
+      <button class="button primary" type="submit">Unlock</button>
+      <p id="lockMsg" class="lock-msg" role="alert"></p>
+    </form>
+  </section>
+
+  <div id="app" hidden>
+  <header class="top">
+    <h1>Page Filler</h1>
+    <p class="tag">Upload a page with questions. AI answers them and types the answers where they go.</p>
+    <span id="modeBadge" class="badge" hidden>Mock mode</span>
+    <button id="lockBtn" class="button secondary small lock-btn" type="button">Lock</button>
+  </header>
+
+  <main class="layout">
+    <aside class="panel">
+      <label id="drop" class="drop" tabindex="0">
+        <input id="fileInput" type="file" accept="image/*" multiple hidden />
+        <strong>Drop page images here</strong>
+        <span>or click to choose · paste with Ctrl/⌘+V</span>
+      </label>
+      <label class="camera-btn button secondary">
+        <input id="cameraInput" type="file" accept="image/*" capture="environment" hidden />
+        Take a photo
+      </label>
+
+      <div id="queue" class="queue"></div>
+
+      <label class="field">
+        <span>Instructions (optional)</span>
+        <textarea id="instructions" rows="4" placeholder="e.g. My name is Sam, class 7B. Show working for maths. Write answers in Spanish."></textarea>
+      </label>
+
+      <fieldset class="field">
+        <legend>Writing style</legend>
+        <select id="fontSelect">
+          <option value="Patrick Hand">Neat handwriting</option>
+          <option value="Caveat">Casual handwriting</option>
+          <option value="Inter">Typed (sans)</option>
+          <option value="Courier Prime">Typewriter</option>
+        </select>
+        <div class="row">
+          <label class="color"><input id="inkColor" type="color" value="#1a3fb0" /> Ink</label>
+          <label class="check"><input id="showBoxes" type="checkbox" checked /> Show boxes while editing</label>
+        </div>
+      </fieldset>
+
+      <button id="fillBtn" class="button primary" disabled>Fill pages</button>
+      <button id="downloadAll" class="button secondary" hidden>Download all</button>
+      <p class="hint">Tip: drag an answer to move it, drag its corner to resize, double-click empty space to add one.</p>
+    </aside>
+
+    <section id="pages" class="pages">
+      <div class="empty" id="emptyState">
+        <p>Your filled pages will appear here.</p>
+      </div>
+    </section>
+  </main>
+  </div>
+
+  <template id="pageTpl">
+    <article class="page">
+      <header class="page-head">
+        <div>
+          <h2 class="page-title"></h2>
+          <p class="page-desc"></p>
+        </div>
+        <div class="page-actions">
+          <button class="button secondary small retry">Re-run</button>
+          <button class="button primary small download" disabled>Download PNG</button>
+        </div>
+      </header>
+      <div class="page-body">
+        <div class="canvas-wrap">
+          <canvas></canvas>
+          <div class="overlay" hidden><div class="spinner"></div><span>Reading and answering…</span></div>
+        </div>
+        <div class="answers">
+          <p class="notes" hidden></p>
+          <ol class="answer-list"></ol>
+          <button class="button secondary small add">+ Add answer</button>
+        </div>
+      </div>
+    </article>
+  </template>
+
+  <script src="app.js" type="module"></script>
+</body>
+</html>

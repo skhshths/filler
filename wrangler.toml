@@ -1,0 +1,7 @@
+name = "page-filler"
+pages_build_output_dir = "public"
+compatibility_date = "2025-09-01"
+
+# Free Cloudflare Workers AI (10,000 neurons/day). Gives the functions env.AI.
+[ai]
+binding = "AI"
