@@ -1,7 +1,8 @@
 // POST /api/unlock  { password }
-//   right password  -> 200 { ok, mock, aiConfigured, used, limit, remaining, idleMinutes, maxPagesPerUpload }
-//   kill password   -> deletes every queued page and result on the server, then a 500
-//                      that looks like an ordinary server crash; the page wipes itself
+//   right password  -> 200 { ok, mock, aiConfigured, used, limit, remaining, epoch, idleMinutes, maxPagesPerUpload }
+//   kill password   -> deletes every page on the server and bumps the wipe counter
+//                      (every device then wipes itself), then a 500 that looks like an
+//                      ordinary server crash; this page wipes itself
 //   wrong password  -> 401 after a delay
 import { checkPassword, json, penalty } from "./auth.js";
 import { guard } from "./guard.js";
@@ -36,6 +37,7 @@ export async function onRequestPost({ request, env }) {
     used: g.used,
     limit: g.limit,
     remaining: g.remaining,
+    epoch: g.epoch,
     idleMinutes: intEnv(env.IDLE_LOCK_MINUTES, 5),
     maxPagesPerUpload: intEnv(env.MAX_PAGES_PER_UPLOAD, 5),
   });

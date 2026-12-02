@@ -1,14 +1,13 @@
 // Cloudflare Worker entry point.
 // Static files in public/ are served automatically by Workers Static Assets.
 // Only requests that don't match a file reach this code.
-import { onRequestPost as fill } from "./fill.js";
+import { onRequestPost as pages } from "./pages.js";
 import { onRequestPost as unlock } from "./unlock.js";
-import { onRequestPost as job } from "./job.js";
 
-// Durable Object class for the background queue and daily page cap.
+// Durable Object class: shared pages, background queue, daily cap, wipe counter.
 export { Guard } from "./guard.js";
 
-const routes = { "/api/fill": fill, "/api/job": job, "/api/unlock": unlock };
+const routes = { "/api/pages": pages, "/api/unlock": unlock };
 
 export default {
   async fetch(request, env, ctx) {

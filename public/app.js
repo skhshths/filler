@@ -1,11 +1,10 @@
 // Page Filler – browser app
-// 1. Save each page in the browser (IndexedDB) and queue it on the server
-//    (/api/fill). The server keeps working even if the app is closed.
-// 2. Collect results (/api/job) and draw the answers over the page.
+// 1. Upload each page to the server (/api/pages), which stores it for every
+//    device and fills it in the background, even with the app closed.
+// 2. Sync every few seconds and draw the answers over the page.
 // 3. Let the user edit, move, resize, add and delete answers, then export PNG.
 
-const SEND_MAX_SIDE = 1568;   // size the AI sees
-const EDIT_MAX_SIDE = 2400;   // size of the editing/export canvas
+const SEND_MAX_SIDE = 1568;   // size the AI sees (also the editing/export size)
 const HANDLE = 14;            // resize handle size in canvas pixels at 1000px width
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -31,7 +30,6 @@ const els = {
 const queue = [];   // { id, file, url }
 const pages = [];   // page state objects
 let nextId = 1;
-const MAX_CONTEXT_CHARS = 6000; // earlier-page context sent with each page
 
 // ---------- Preferences (per browser, optional) ----------
 const prefs = {
@@ -44,7 +42,6 @@ const prefs = {
 // It is kept only in memory, so reloading the page locks the app again.
 let appPassword = "";
 let limits = { idleMinutes: 5, maxPagesPerUpload: 5 };
-let unlockWaiters = [];
 const lockForm = $("#lockForm");
 const pwInput = $("#pw");
 const lockMsg = $("#lockMsg");
@@ -99,13 +96,24 @@ function unlock(password, info) {
   updateUsage(info);
   renderQueue();
   touch();
-  unlockWaiters.forEach((resolve) => resolve());
-  unlockWaiters = [];
-  restorePages().then(() => { poll(); pump(); });
+  // The kill password was used somewhere since this device last opened:
+  // clear what this browser kept (settings, instructions) and anything shown.
+  let stored = null;
+  try { stored = localStorage.getItem("pf.epoch"); } catch { /* ignore */ }
+  if ((stored && Number(stored) !== info.epoch) || (knownEpoch != null && knownEpoch !== info.epoch)) {
+    try { localStorage.clear(); } catch { /* ignore */ }
+    els.instructions.value = "";
+    for (const page of [...pages]) dropPage(page);
+    syncVersion = 0;
+  }
+  knownEpoch = info.epoch;
+  try { localStorage.setItem("pf.epoch", String(info.epoch)); } catch { /* ignore */ }
+  try { indexedDB.deleteDatabase("pagefiller"); } catch { /* ignore */ } // old per-browser storage
+  sync();
 }
 
-// Lock without losing work: pages stay in memory but are hidden until the
-// password is entered again. (Reloading the page clears everything.)
+// Lock without losing anything: pages are hidden until the password is
+// entered again (they're stored on the server either way).
 function softLock(reason = "") {
   if (!appPassword) return;
   appPassword = "";
@@ -117,8 +125,6 @@ function softLock(reason = "") {
   pwInput.focus();
 }
 
-// Wait until unlocked (used by page fills that were running when it locked).
-const waitUnlocked = () => (appPassword ? Promise.resolve() : new Promise((r) => unlockWaiters.push(r)));
 
 $("#lockBtn").onclick = () => softLock("Locked.");
 
@@ -155,11 +161,9 @@ function updateUsage(u) {
 async function selfDestruct() {
   appPassword = "";
   for (const item of queue) URL.revokeObjectURL(item.url);
-  for (const page of pages) { URL.revokeObjectURL(page.url); page.img = null; page.base = null; page.answers = []; }
+  for (const page of pages) { clearTimeout(page.saveTimer); if (page.url?.startsWith("blob:")) URL.revokeObjectURL(page.url); page.img = null; page.base = null; page.answers = []; }
   queue.length = 0;
   pages.length = 0;
-  await closeDb();
-  try { indexedDB.deleteDatabase(DB_NAME); } catch { /* ignore */ }
   try { localStorage.clear(); } catch { /* ignore */ }
   try { sessionStorage.clear(); } catch { /* ignore */ }
   try { for (const k of await caches.keys()) await caches.delete(k); } catch { /* ignore */ }
@@ -257,66 +261,93 @@ function canvasToBase64Jpeg(c, quality = 0.9) {
   return c.toDataURL("image/jpeg", quality).split(",")[1];
 }
 
-// ---------- Saved pages (IndexedDB, in this browser) ----------
-// Every page is saved the moment it's added, and again after every change,
-// so closing the app never loses work. The kill password deletes all of it.
-const DB_NAME = "pagefiller";
-let dbPromise = null;
-function db() {
-  dbPromise ??= new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore("pages", { keyPath: "id" });
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-  return dbPromise;
-}
-async function dbDo(mode, fn) {
+// ---------- Server API ----------
+const api = (body) =>
+  fetch("/api/pages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-app-password": appPassword },
+    body: JSON.stringify(body),
+  }).then(async (res) => ({ res, data: await res.json().catch(() => ({ error: `Server error (${res.status}).` })) }));
+
+// ---------- Pages are stored on the server and shared by every device ----------
+// This browser keeps only a temporary copy while the app is open. Every few
+// seconds it asks the server what changed, so pages, edits and answers show up
+// on every device. The kill password (typed anywhere) wipes the server and
+// every device.
+const SYNC_MS = 3000;
+let syncVersion = 0;     // last server version this device has seen
+let knownEpoch = null;   // wipe counter; if it changes, every device wipes itself
+let syncing = false;
+
+async function sync() {
+  if (syncing || !appPassword) return;
+  syncing = true;
   try {
-    const d = await db();
-    return await new Promise((resolve, reject) => {
-      const tx = d.transaction("pages", mode);
-      const out = fn(tx.objectStore("pages"));
-      tx.oncomplete = () => resolve(out?.result);
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch (err) {
-    console.warn("Saving pages is unavailable in this browser:", err);
-    return undefined;
+    let r;
+    try { r = await api({ op: "sync", since: syncVersion }); } catch { return; } // offline: try again later
+    const { res, data } = r;
+    if (!res.ok) return;
+    if (knownEpoch != null && data.epoch !== knownEpoch) return selfDestruct(); // wiped from another device
+    updateUsage(data);
+    for (const id of data.deleted || []) {
+      const page = pages.find((p) => p.id === id);
+      if (page) dropPage(page);
+    }
+    for (const rec of (data.pages || []).sort((a, b) => a.created - b.created)) {
+      const page = pages.find((p) => p.id === rec.id);
+      if (page) mergePage(page, rec);
+      else if (!pendingAdds.has(rec.id)) createPage(rec);
+    }
+    syncVersion = data.version;
+  } finally {
+    syncing = false;
   }
 }
-const dbAll = () => dbDo("readonly", (s) => s.getAll());
-const dbDelete = (id) => dbDo("readwrite", (s) => s.delete(id));
-async function closeDb() {
-  if (!dbPromise) return;
-  try { (await dbPromise).close(); } catch { /* ignore */ }
-  dbPromise = null;
+setInterval(sync, SYNC_MS);
+
+// Server changes to a page this device already shows.
+function mergePage(page, rec) {
+  if (rec.version <= page.version) return;
+  const editingHere = page.saveTimer || Date.now() - (page.lastEdit || 0) < 4000;
+  Object.assign(page, {
+    status: rec.status, error: rec.error, context: rec.context,
+    description: rec.description, notesText: rec.notes, asks: rec.asks, version: rec.version, link: rec.link,
+  });
+  // Don't overwrite answers while you're in the middle of editing them here.
+  if (!editingHere) {
+    page.answers = rec.answers;
+    page.savedJSON = JSON.stringify(rec.answers);
+    if (page.selected >= page.answers.length) page.selected = -1;
+  }
+  renderAsks(page);
+  applyStatus(page);
 }
 
-function pageRecord(p) {
-  return {
-    id: p.id, name: p.name, blob: p.blob, link: p.link, created: p.created,
-    status: p.status, jobId: p.jobId, error: p.error,
-    answers: p.answers, context: p.context, description: p.description, notes: p.notesText,
-    asks: p.asks,
-  };
-}
-async function savePage(page) {
-  if (page.deleted) return;
-  clearTimeout(page.saveTimer);
-  await dbDo("readwrite", (s) => s.put(pageRecord(page)));
-}
-// Edits (typing, dragging) save half a second after you stop.
+// Edits save to the server half a second after you stop typing or dragging.
 function scheduleSave(page) {
+  const now = JSON.stringify(page.answers);
+  if (now === page.savedJSON) return;
+  page.lastEdit = Date.now();
   clearTimeout(page.saveTimer);
-  page.saveTimer = setTimeout(() => savePage(page), 500);
+  page.saveTimer = setTimeout(() => saveAnswers(page), 500);
+}
+async function saveAnswers(page) {
+  page.saveTimer = null;
+  const json = JSON.stringify(page.answers);
+  if (json === page.savedJSON || page.deleted || !appPassword) return;
+  try {
+    const { res, data } = await api({ op: "update", id: page.id, answers: page.answers });
+    if (res.ok) { page.savedJSON = json; page.version = Math.max(page.version || 0, data.version || 0); }
+    else if (res.status === 404) dropPage(page);
+    else scheduleSave(page); // try again
+  } catch {
+    page.saveTimer = setTimeout(() => saveAnswers(page), 3000); // offline: retry
+  }
 }
 
 // ---------- Filling ----------
-// Pages go into a queue on the server, which keeps working even if this app
-// is closed. The app checks back every few seconds and collects results.
-//   status: waiting (not sent yet) → queued/running (on the server) → done | error
-const POLL_MS = 3000;
+//   status: sending (uploading) → waiting → running (on the server) → done | error
+const pendingAdds = new Set();
 
 els.fillBtn.onclick = async () => {
   const items = queue.splice(0, queue.length);
@@ -324,40 +355,68 @@ els.fillBtn.onclick = async () => {
   renderQueue();
   const batch = crypto.randomUUID();
   const created = Date.now();
-  for (const [i, item] of items.entries()) {
+  // Show every page straight away, then upload them in order.
+  const uploads = items.map((item, i) => {
+    const id = crypto.randomUUID();
+    pendingAdds.add(id);
     const page = createPage({
-      id: crypto.randomUUID(),
-      name: item.file.name || `Page ${i + 1}`,
-      blob: item.file,
-      link: linked ? { batch, index: i } : null,
-      created: created + i,
-      status: "waiting",
-    });
-    URL.revokeObjectURL(item.url);
-    await savePage(page);
-  }
-  pump();
+      id, name: item.file.name || `Page ${i + 1}`, created: created + i,
+      link: linked ? { batch, index: i } : null, status: "sending",
+    }, item.url);
+    return { item, page };
+  });
+  for (const { item, page } of uploads) await upload(page, item);
 };
 
-function createPage(rec) {
+// Closing during the first moments would lose pages that haven't reached the
+// server yet, so the browser asks "Leave site?" until uploads finish.
+window.addEventListener("beforeunload", (e) => {
+  if (pages.some((p) => p.status === "sending")) { e.preventDefault(); e.returnValue = ""; }
+});
+
+async function upload(page, item) {
+  try {
+    page.img ??= await loadImage(page.url);
+    const c = scaledCanvas(page.img, SEND_MAX_SIDE);
+    let image = canvasToBase64Jpeg(c, 0.88);
+    if (image.length > 1_500_000) image = canvasToBase64Jpeg(c, 0.7);
+    if (image.length > 1_800_000) image = canvasToBase64Jpeg(scaledCanvas(page.img, 1200), 0.7);
+    page.base = c;
+    const { res, data } = await api({
+      op: "add", id: page.id, name: page.name, created: page.created, link: page.link,
+      instructions: els.instructions.value, image,
+    });
+    updateUsage(data);
+    if (!res.ok) throw Object.assign(new Error(data.error || `Server error (${res.status}).`), { status: res.status });
+    mergePage(page, data.page);
+  } catch (err) {
+    page.status = "error";
+    page.error = err.status ? err.message : "Couldn't upload this page. Check your connection and add it again.";
+    page.unsaved = true; // never reached the server
+    applyStatus(page);
+  } finally {
+    pendingAdds.delete(page.id);
+    if (item) URL.revokeObjectURL(item.url);
+  }
+}
+
+function createPage(rec, localUrl = null) {
   const node = els.tpl.content.firstElementChild.cloneNode(true);
   const page = {
     id: rec.id,
     name: rec.name,
-    blob: rec.blob,
-    url: URL.createObjectURL(rec.blob),
+    url: localUrl,               // object URL while uploading from this device
     created: rec.created,
     link: rec.link || null,      // { batch, index } when pages share context
     status: rec.status || "waiting",
-    jobId: rec.jobId || null,
     error: rec.error || "",
     answers: rec.answers || [],
-    context: rec.context || "",  // the AI's summary of this page, passed to later pages
+    savedJSON: JSON.stringify(rec.answers || []),
+    context: rec.context || "",
     description: rec.description || "",
     notesText: rec.notes || "",
-    // your own questions: { id, question, status, jobId, answer, error }
-    // One interrupted mid-send may or may not have reached the server; check it.
-    asks: (rec.asks || []).map((a) => (a.status === "sending" ? { ...a, status: "queued" } : a)),
+    asks: rec.asks || [],        // your own questions: { id, question, status, answer, error }
+    version: rec.version || 0,
     node,
     canvas: $("canvas", node),
     overlay: $(".overlay", node),
@@ -385,7 +444,9 @@ function createPage(rec) {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $(".ask", node).requestSubmit(); }
   };
   renderAsks(page);
-  els.pages.append(node);
+  // Keep pages in upload order.
+  const after = pages.filter((p) => p.created > page.created).sort((a, b) => a.created - b.created)[0];
+  els.pages.insertBefore(node, after ? after.node : null);
   pages.push(page);
   els.empty.hidden = true;
   updatePageButtons();
@@ -395,17 +456,22 @@ function createPage(rec) {
 
 async function showPage(page) {
   try {
-    page.img ??= await loadImage(page.url);
+    if (!page.img) {
+      if (!page.url) {
+        const { res, data } = await api({ op: "image", id: page.id });
+        if (!res.ok) throw new Error(data.error || "Couldn't load this page's image.");
+        page.url = `data:image/jpeg;base64,${data.image}`;
+      }
+      page.img = await loadImage(page.url);
+    }
   } catch (err) {
     showOverlay(page, "error", err.message);
     return;
   }
-  if (!page.base) {
-    const edit = scaledCanvas(page.img, EDIT_MAX_SIDE);
-    page.canvas.width = edit.width;
-    page.canvas.height = edit.height;
-    page.base = edit;
-  }
+  if (page.deleted) return;
+  if (!page.base) page.base = scaledCanvas(page.img, SEND_MAX_SIDE);
+  page.canvas.width = page.base.width;
+  page.canvas.height = page.base.height;
   applyStatus(page);
 }
 
@@ -413,132 +479,82 @@ async function showPage(page) {
 async function applyStatus(page) {
   const retry = $(".retry", page.node);
   const download = $(".download", page.node);
-  const busy = ["waiting", "queued", "running"].includes(page.status);
-  retry.disabled = busy;
+  const busy = ["sending", "waiting", "running"].includes(page.status);
+  retry.disabled = busy || page.unsaved;
   download.disabled = busy || !page.base;
+  $(".ask button", page.node).disabled = page.status === "sending" || page.unsaved;
   $(".page-desc", page.node).textContent = page.description || "";
   page.notes.hidden = !page.notesText;
   page.notes.textContent = page.notesText;
   renderList(page);
   await fontsReady();
-  redraw(page, { save: false });
+  redraw(page);
   if (page.status === "error") showOverlay(page, "error", page.error);
   else if (busy) showOverlay(page, "loading", statusText(page));
   else hideOverlay(page);
-  els.downloadAll.hidden = pages.filter((p) => p.status === "done").length < 2;
+  updatePageButtons();
 }
 
 function statusText(page) {
+  if (page.status === "sending") return "Uploading…";
   if (page.status === "waiting" && page.link && page.link.index > 0) return "Waiting for the earlier pages…";
-  if (page.status === "waiting") return "Sending…";
-  if (page.status === "queued") return "In the queue… it keeps going even if you close the app";
+  if (page.status === "waiting") return "In the queue… it keeps going even if you close the app";
   return "Reading and answering… it keeps going even if you close the app";
 }
 
-// Summaries and current answers of earlier pages in the same linked batch.
-// Uses the answers as they are now, so your edits carry forward.
-function previousPagesFor(page) {
-  if (!page.link) return [];
-  const earlier = pages
-    .filter((p) => p.link && p.link.batch === page.link.batch && p.link.index < page.link.index && (p.context || p.answers.length))
-    .sort((a, b) => a.link.index - b.link.index)
-    .map((p) => ({
-      page: p.link.index + 1,
-      context: p.context,
-      answers: p.answers.filter((a) => a.answer.trim()).map((a) => ({ question: a.question, answer: a.answer })),
-    }));
-  // Keep the most recent pages if it gets long.
-  while (earlier.length > 1 && JSON.stringify(earlier).length > MAX_CONTEXT_CHARS) earlier.shift();
-  return earlier;
+async function rerun(page) {
+  const { res, data } = await api({ op: "rerun", id: page.id, instructions: els.instructions.value }).catch(() => ({ res: {}, data: {} }));
+  updateUsage(data);
+  if (res.ok) return mergePage(page, data.page);
+  if (res.status === 404) return dropPage(page);
+  showOverlay(page, "error", data.error || "Couldn't reach the server. Try again.");
 }
 
-// A linked page waits until every earlier page in its batch has finished.
-function readyToSend(page) {
-  if (!page.link) return true;
-  return pages
-    .filter((p) => p.link && p.link.batch === page.link.batch && p.link.index < page.link.index)
-    .every((p) => p.status === "done" || p.status === "error");
+// Removes the page from the screen (it was deleted here or on another device).
+function dropPage(page) {
+  page.deleted = true;
+  clearTimeout(page.saveTimer);
+  if (page.url?.startsWith("blob:")) URL.revokeObjectURL(page.url);
+  page.node.remove();
+  const i = pages.indexOf(page);
+  if (i >= 0) pages.splice(i, 1);
+  els.empty.hidden = pages.length > 0;
+  updatePageButtons();
 }
 
-const api = (path, body) =>
-  fetch(path, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-app-password": appPassword },
-    body: JSON.stringify(body),
-  }).then(async (res) => ({ res, data: await res.json().catch(() => ({ error: `Server error (${res.status}).` })) }));
-
-let pumping = false;
-// Sends every page that is ready. Safe to call any time.
-async function pump() {
-  if (pumping || !appPassword) return;
-  pumping = true;
-  try {
-    for (const page of [...pages].sort((a, b) => a.created - b.created)) {
-      if (page.deleted || page.status !== "waiting" || !readyToSend(page)) continue;
-      await submit(page);
-    }
-  } finally {
-    pumping = false;
+async function removePage(page, ask = true) {
+  if (ask && ["waiting", "running"].includes(page.status) && !confirm("This page is still being filled. Remove it anyway?")) return;
+  if (ask && !confirm("Remove this page from every device?")) return;
+  if (!page.unsaved) {
+    const { res } = await api({ op: "delete", id: page.id }).catch(() => ({ res: {} }));
+    if (!res.ok && res.status !== 404) return alert("Couldn't reach the server. Try again.");
   }
+  dropPage(page);
 }
 
-async function submit(page) {
-  try {
-    page.img ??= await loadImage(page.url);
-    const send = scaledCanvas(page.img, SEND_MAX_SIDE);
-    let image = canvasToBase64Jpeg(send, 0.9);
-    if (image.length > 1_500_000) image = canvasToBase64Jpeg(send, 0.7);
-    // Reuse the id if a send was interrupted: the server ignores duplicates,
-    // so a page is never queued (or counted) twice.
-    page.jobId ??= crypto.randomUUID();
-    await savePage(page);
-    const { res, data } = await api("/api/fill", {
-      jobId: page.jobId,
-      image,
-      instructions: els.instructions.value,
-      previousPages: previousPagesFor(page),
-    });
-    updateUsage(data);
-    if (!res.ok) throw Object.assign(new Error(data.error || `Server error (${res.status}).`), { status: res.status });
-    page.status = data.status || "queued";
-  } catch (err) {
-    if (err.status === 401) return; // locked meanwhile; stays "waiting" and resumes after unlock
-    page.status = "error";
-    page.error = err.status ? err.message : "Couldn't reach the server. Check your connection, then press Re-run.";
-  }
-  await savePage(page);
-  applyStatus(page);
+function updatePageButtons() {
+  els.clearAll.hidden = pages.length < 2;
+  els.downloadAll.hidden = pages.filter((p) => p.status === "done").length < 2;
 }
 
-// Checks the server for pages that are still being filled.
-let polling = false;
+els.clearAll.onclick = async () => {
+  if (!confirm(`Remove all ${pages.length} pages from every device?`)) return;
+  const { res } = await api({ op: "clear" }).catch(() => ({ res: {} }));
+  if (!res.ok) return alert("Couldn't reach the server. Try again.");
+  for (const page of [...pages]) dropPage(page);
+};
+
 // ---------- "Ask about this page" ----------
 async function askQuestion(page, question) {
-  const ask = { id: crypto.randomUUID(), question, status: "sending", jobId: crypto.randomUUID(), answer: "", error: "" };
-  page.asks.push(ask);
+  const askId = crypto.randomUUID();
+  page.asks = [...page.asks, { id: askId, question, status: "sending", answer: "", error: "" }];
   renderAsks(page);
-  await savePage(page);
-  try {
-    page.img ??= await loadImage(page.url);
-    const send = scaledCanvas(page.img, SEND_MAX_SIDE);
-    let image = canvasToBase64Jpeg(send, 0.9);
-    if (image.length > 1_500_000) image = canvasToBase64Jpeg(send, 0.7);
-    const { res, data } = await api("/api/fill", {
-      jobId: ask.jobId,
-      kind: "ask",
-      question,
-      image,
-      pageAnswers: page.answers.filter((a) => a.answer.trim()).map((a) => ({ question: a.question, answer: a.answer })),
-    });
-    updateUsage(data);
-    if (!res.ok) throw new Error(data.error || `Server error (${res.status}).`);
-    ask.status = "queued";
-  } catch (err) {
-    ask.status = "error";
-    ask.error = err.message === "Failed to fetch" ? "Couldn't reach the server. Try again." : err.message;
-  }
+  const { res, data } = await api({ op: "ask", id: page.id, askId, question }).catch(() => ({ res: {}, data: {} }));
+  updateUsage(data);
+  if (res.ok) return mergePage(page, data.page);
+  const ask = page.asks.find((a) => a.id === askId);
+  if (ask) { ask.status = "error"; ask.error = data.error || "Couldn't reach the server. Try again."; ask.local = true; }
   renderAsks(page);
-  await savePage(page);
 }
 
 function renderAsks(page) {
@@ -558,7 +574,7 @@ function renderAsks(page) {
       a.textContent = ask.answer;
       const add = document.createElement("button");
       add.className = "button secondary small";
-      add.textContent = ask.added ? "Add to page again" : "Add to page";
+      add.textContent = page.answers.some((x) => x.askId === ask.id) ? "Add to page again" : "Add to page";
       add.onclick = () => addAskToPage(page, ask);
       actions.append(add);
     } else if (ask.status === "error") {
@@ -567,7 +583,7 @@ function renderAsks(page) {
       const retry = document.createElement("button");
       retry.className = "button secondary small";
       retry.textContent = "Ask again";
-      retry.onclick = () => { removeAsk(page, ask); askQuestion(page, ask.question); };
+      retry.onclick = async () => { await removeAsk(page, ask); askQuestion(page, ask.question); };
       actions.append(retry);
     } else {
       a.innerHTML = `<span class="mini-spinner"></span> Thinking… (keeps going if you close the app)`;
@@ -577,143 +593,29 @@ function renderAsks(page) {
   }
 }
 
-function removeAsk(page, ask) {
-  page.asks.splice(page.asks.indexOf(ask), 1);
-  if (["queued", "running"].includes(ask.status)) api("/api/job", { jobId: ask.jobId, ack: true }).catch(() => {});
+async function removeAsk(page, ask) {
+  page.asks = page.asks.filter((a) => a.id !== ask.id);
   renderAsks(page);
-  savePage(page);
+  if (!ask.local) await api({ op: "deleteAsk", id: page.id, askId: ask.id }).catch(() => {});
 }
 
 // Writes the question and answer onto the bottom of the page; drag to move.
-async function addAskToPage(page, ask) {
-  const stacked = page.answers.filter((a) => a.fromAsk).length;
+function addAskToPage(page, ask) {
+  const stacked = page.answers.filter((a) => a.askId).length;
   const h = 0.1;
   page.answers.push({
     question: `Your question: ${ask.question}`,
     answer: `Q: ${ask.question}\nA: ${ask.answer}`,
     kind: "text",
-    fromAsk: true,
+    askId: ask.id,
     x: 0.05,
     y: Math.max(0.02, 1 - h - 0.02 - stacked * (h + 0.01)),
     w: 0.9,
     h,
   });
-  ask.added = true;
-  if (page.status !== "done") { page.status = "done"; page.error = ""; }
   renderAsks(page);
-  await applyStatus(page);
+  renderList(page);
   select(page, page.answers.length - 1);
-  await savePage(page);
-}
-
-async function pollAsks() {
-  for (const page of pages.filter((p) => !p.deleted)) {
-    for (const ask of page.asks.filter((a) => ["queued", "running"].includes(a.status))) {
-      let r;
-      try { r = await api("/api/job", { jobId: ask.jobId }); } catch { return; }
-      const { res, data } = r;
-      if (res.status === 401) return;
-      updateUsage(data);
-      if (res.status === 404) { ask.status = "error"; ask.error = "This question wasn't sent before the app closed, or has expired. Ask again."; }
-      else if (!res.ok) { ask.status = "error"; ask.error = data.error || `Server error (${res.status}).`; }
-      else if (data.status === "done") { ask.status = "done"; ask.answer = data.result.answer; }
-      else if (data.status === "error") { ask.status = "error"; ask.error = data.error || "The AI couldn't answer. Ask again."; }
-      else continue;
-      await savePage(page);
-      renderAsks(page);
-      api("/api/job", { jobId: ask.jobId, ack: true }).catch(() => {});
-    }
-  }
-}
-
-async function poll() {
-  if (polling || !appPassword) return;
-  polling = true;
-  try {
-    for (const page of pages.filter((p) => !p.deleted && ["queued", "running"].includes(p.status) && p.jobId)) {
-      let r;
-      try { r = await api("/api/job", { jobId: page.jobId }); } catch { break; } // offline: try again later
-      const { res, data } = r;
-      if (res.status === 401) break;
-      updateUsage(data);
-      if (!res.ok) {
-        page.status = "error";
-        page.error = data.error || `Server error (${res.status}).`;
-      } else if (data.status === "done") {
-        Object.assign(page, {
-          status: "done",
-          error: "",
-          answers: data.result.answers,
-          context: data.result.page_context || "",
-          description: data.result.page_description || "",
-          notesText: data.result.notes
-            ? `Note: ${data.result.notes}`
-            : data.result.answers.length ? "" : "No questions were found on this page. You can still add answers by hand.",
-          selected: -1,
-        });
-      } else if (data.status === "error") {
-        page.status = "error";
-        page.error = data.error || "Filling this page failed. Press Re-run.";
-      } else {
-        if (data.status !== page.status) { page.status = data.status; applyStatus(page); savePage(page); }
-        continue;
-      }
-      await savePage(page); // saved here first…
-      applyStatus(page);
-      api("/api/job", { jobId: page.jobId, ack: true }).catch(() => {}); // …then removed from the server
-    }
-    await pollAsks();
-  } finally {
-    polling = false;
-  }
-  pump();
-}
-setInterval(poll, POLL_MS);
-
-async function rerun(page) {
-  page.status = "waiting";
-  page.jobId = null;
-  page.error = "";
-  await savePage(page);
-  applyStatus(page);
-  pump();
-}
-
-async function removePage(page) {
-  if (["queued", "running"].includes(page.status) && !confirm("This page is still being filled. Remove it anyway?")) return;
-  page.deleted = true;
-  clearTimeout(page.saveTimer);
-  await dbDelete(page.id);
-  if (page.jobId) api("/api/job", { jobId: page.jobId, ack: true }).catch(() => {});
-  URL.revokeObjectURL(page.url);
-  page.node.remove();
-  pages.splice(pages.indexOf(page), 1);
-  els.empty.hidden = pages.length > 0;
-  updatePageButtons();
-  pump(); // a linked page may have been waiting on this one
-}
-
-function updatePageButtons() {
-  els.clearAll.hidden = pages.length < 2;
-  els.downloadAll.hidden = pages.filter((p) => p.status === "done").length < 2;
-}
-
-els.clearAll.onclick = async () => {
-  if (!confirm(`Remove all ${pages.length} pages from this device?`)) return;
-  for (const page of [...pages]) { page.status = "done"; await removePage(page); }
-};
-
-// Brings back saved pages after unlocking (once per visit).
-let restored = false;
-async function restorePages() {
-  if (restored) return;
-  restored = true;
-  const recs = ((await dbAll()) || []).sort((a, b) => a.created - b.created);
-  for (const rec of recs) {
-    if (!rec.blob) { dbDelete(rec.id); continue; }
-    createPage(rec);
-  }
-  if (recs.length) { poll(); pump(); }
 }
 
 function showOverlay(page, kind, msg) {
@@ -795,7 +697,7 @@ function redrawAll() { fontsReady().then(() => pages.forEach(redraw)); }
 function redraw(page, { forExport = false, save = true } = {}) {
   const c = page.canvas;
   if (!page.base) return;
-  if (!forExport && save && page.status === "done") scheduleSave(page);
+  if (!forExport && save && page.status === "done" && !page.unsaved) scheduleSave(page);
   const ctx = c.getContext("2d");
   ctx.clearRect(0, 0, c.width, c.height);
   ctx.drawImage(page.base, 0, 0);

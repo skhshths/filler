@@ -4,9 +4,9 @@ Upload photos or scans of pages with questions (worksheets, homework, quizzes, f
 
 - **Free AI:** **Cloudflare Workers AI** (Meta Llama 4 Scout, a model that can read images). It needs no API key and no credit card. **Ollama** on your own computer is also supported.
 - **Multi-page:** pages uploaded together can be linked, so page 3 can use the reading passage from page 1.
-- **Never lose a page:** pages are saved on your device as soon as you add them, and the server keeps filling them even if you close the app. Reopen it and they're there.
+- **Pages on every device:** pages are saved online the moment you add them. Open the app on your phone, laptop or anywhere else and they're all there, with edits and answers syncing within a few seconds. Filling keeps going even with every device closed.
 - **Ask about this page:** type your own question under any page. The AI answers from the page, and **Add to page** writes the Q&A onto the bottom of the page.
-- **Locked down:** password lock, a **kill password** that wipes the app and shows a fake error, a **daily page limit**, **auto-lock** when idle, and a **max pages per upload**.
+- **Locked down:** password lock, a **kill password** that wipes everything on every device and shows a fake error, a **daily page limit**, **auto-lock** when idle, and a **max pages per upload**.
 - **Hosting:** one Cloudflare Worker (free plan) serving the website plus a small API.
 
 ---
@@ -17,7 +17,7 @@ Upload photos or scans of pages with questions (worksheets, homework, quizzes, f
 2. [Deploy to Cloudflare](#deploy-to-cloudflare)
 3. [Using the app](#using-the-app)
 4. [Multi-page worksheets](#multi-page-worksheets)
-5. [Saved pages and closing the app](#saved-pages-and-closing-the-app)
+5. [Pages on every device](#pages-on-every-device)
 6. [Ask about this page](#ask-about-this-page)
 7. [Security and limits](#security-and-limits)
 8. [Free AI limits and accuracy](#free-ai-limits-and-accuracy)
@@ -32,25 +32,25 @@ Upload photos or scans of pages with questions (worksheets, homework, quizzes, f
 ## How it works
 
 ```
-Browser (public/)                               Cloudflare Worker (src/)
-─────────────────                               ────────────────────────
-Lock screen ── password ──────────────────────▶ /api/unlock  checks secrets, returns pages left today
-Add pages → saved in this browser (IndexedDB)
-Shrink each to ≤1568 px JPEG
- + summaries of earlier linked pages ─────────▶ /api/fill    password check, reserve 1 page
-   (or your own question about a page)                       of today's cap, put the job in the queue
+Any device (public/)                            Cloudflare Worker (src/)
+────────────────────                            ────────────────────────
+Lock screen ── password ──────────────────────▶ /api/unlock  checks secrets; pages left today; wipe counter
+Add pages → shrink to ≤1568 px JPEG ──────────▶ /api/pages   "add": stores the page, reserves 1 page of
+                                                             today's cap, queues it
+Edits, re-runs, questions, removals ──────────▶ /api/pages   "update" / "rerun" / "ask" / "delete" …
                                                                    │
                                                 Guard (Durable Object) ◀┘
-                                                  background queue: runs the AI (Workers AI / Ollama)
-                                                  even with the app closed; refunds failed pages
-Every 3 s: "is it done?" ─────────────────────▶ /api/job     result → saved in the browser → deleted
-Canvas editor: draw text / ✓ / ◯ · drag · resize · edit                     from the server
+                                                  • every page, image, answer and question
+                                                  • background queue: runs the AI (Workers AI / Ollama)
+                                                    with every device closed; linked pages in order
+                                                  • daily cap (refunds failures) · wipe counter
+Every 3 s: "what changed?" ◀──────────────────▶ /api/pages   "sync": only what changed since last time
+Canvas editor: draw text / ✓ / ◯ · drag · resize · edit
 Download PNG (made in the browser)
 ```
 
 - For each question the AI returns the answer, a box for where to write it, and how to mark it: **write**, **check** a box, or **circle** an option.
-- **Your pages live in your browser** (IndexedDB) and are saved after every change.
-- **The server only keeps** a queued page until it's filled, and the result until the app collects it. Each is then deleted, and anything left is deleted after 24 hours. Besides that, it remembers only today's page counter.
+- **Pages are stored on the server** (in the Durable Object, inside your Cloudflare account) and shared by every device that unlocks the app. A browser only holds a temporary copy while it's open.
 - Text shrinks and wraps to fit each box. One-line answers sit on the blank line.
 
 ---
@@ -72,7 +72,7 @@ If you already created the Worker from this repo (**Workers & Pages → Create �
 `wrangler.toml` sets up three things automatically on deploy:
 - **Static assets:** the website in `public/`
 - **Workers AI** binding `AI`: the free AI
-- **Durable Object** `Guard`: the background queue and the daily cap, created on first deploy
+- **Durable Object** `Guard`: stores the pages, runs the background queue, keeps the daily cap. It's created on first deploy.
 
 ### 2. Add the passwords as encrypted secrets
 
@@ -83,7 +83,7 @@ Your Worker → **Settings → Variables and Secrets → Add**, choose **Type: S
 | Name | Example | Purpose |
 |---|---|---|
 | `APP_PASSWORD` | `1234` | Unlocks the app (required) |
-| `KILL_PASSWORD` | `0000` | Wipes the app and shows a fake error |
+| `KILL_PASSWORD` | `0000` | Wipes every page on every device and shows a fake error |
 
 Saving secrets in the dashboard takes effect right away. If it doesn't, redeploy.
 
@@ -114,7 +114,7 @@ Add plain variables (Type: **Text**) to change the defaults. See [Settings refer
 7. Pick a **writing style** (two handwriting fonts, typed, typewriter) and **ink colour**.
 8. **Ask about this page** (box under each page): type any question, e.g. *"explain question 3 step by step"* or *"is my answer to 2 right?"*, and press **Ask** or Enter. See [Ask about this page](#ask-about-this-page).
 9. **Download PNG**, or **Download all**. The blue editing boxes aren't in the download.
-10. **Remove** deletes a page from this device. **Remove all pages** clears them all.
+10. **Remove** deletes a page **everywhere**. **Remove all pages** clears them all, on every device.
 
 ---
 
@@ -124,28 +124,27 @@ When you upload 2 or more pages together, a checkbox appears: **"Pages are conne
 
 **Connected:** pages run **in the numbered order**, one at a time. For each page, the AI also writes a short summary of anything later pages might need: a reading passage, story facts, table data, definitions, its key answers. Each later page receives those summaries plus the earlier answers, as text. So:
 - *Page 1: a story. Page 2: "Why did Mia hide the key?"* works.
-- *"Use your answer to question 3"* across pages works, and uses your **edited** answer if you changed it before that page ran.
+- *"Use your answer to question 3"* across pages works, and uses your **edited** answer if you changed it before that page ran, on any device.
 - **Re-run** on page 3 uses pages 1–2 as they are now.
+- The server runs them in order by itself, so it doesn't matter if you close the app halfway.
 
 **Not connected:** pages are filled independently, two at a time (faster).
 
 **Limits of this approach:**
 - Later pages get a **summary**, not the earlier image. A question needing the exact wording of a long passage may miss details. Paste the passage into **Instructions** for those.
 - Same-page context (a passage and its questions on one page) always works best, because the AI sees the whole page at once.
-- Only the most recent ~6,000 characters of earlier-page context are sent, to keep within the free allowance.
+- Only the most recent ~8,000 characters of earlier-page context are sent, to keep within the free allowance.
 
 ---
 
-## Saved pages and closing the app
+## Pages on every device
 
-You can close the tab, lock your phone, or lose connection at any point:
-
-- **Every page is saved in this browser** the moment you click Fill, including the image, answers, your edits, and your questions. Edits save half a second after you stop typing or dragging.
-- **Filling continues on the server** while the app is closed. When you reopen and unlock, finished pages appear straight away and anything still running carries on. Nothing is re-sent or charged twice.
-- **Linked pages** that were waiting for earlier pages get sent automatically when you reopen.
-- Results not collected within **24 hours** are deleted from the server. Press **Re-run** on that page.
-- Saved pages stay until you **Remove** them or use the kill password. They're stored only in **this browser on this device**: another browser or device won't see them, and clearing this site's data deletes them.
-- Saved pages are stored unencrypted in the browser. Someone with full access to your unlocked device and the browser's developer tools could read them. The kill password deletes them.
+- **Saved online straight away.** When you click Fill, each page is uploaded, which takes a second or two. During that moment the browser asks *"Leave site?"* if you try to close it. After that, the page is safe.
+- **Same pages everywhere.** Unlock the app on any device and you see every page: images, answers, edits and questions. Changes made on one device show up on the others within a few seconds.
+- **Keeps going with everything closed.** Filling and questions run on the server. Close every device, come back later, and the results are waiting. Linked pages carry on in order.
+- **Editing on two devices at once:** the last save wins. While you're typing or dragging on one device, it won't be overwritten by the other for a few seconds.
+- **Remove** deletes a page on every device. **Remove all pages** clears everything.
+- Pages stay until you remove them or use the kill password. Each page takes roughly 0.2–1 MB of storage on Cloudflare. Cloudflare's free plan includes a limited amount of Durable Object storage (see Cloudflare's *Durable Objects → Pricing/Limits* page), so remove old pages now and then if you keep hundreds.
 
 ---
 
@@ -155,7 +154,7 @@ Under every page there's an **Ask about this page** box.
 
 - Ask anything about that page, for example *"Explain question 3 step by step"*, *"Is my answer to 2 right?"*, or *"What does the passage say about Mia?"*.
 - The AI sees the page image **and the answers currently on it**, so it can check them.
-- Answers appear below the box. Like everything else, they're saved and keep going if you close the app.
+- Answers appear below the box on every device. Like everything else, they're saved online and keep going if you close the app.
 - **Add to page** writes `Q: … A: …` in a box at the **bottom of the page**. Several stack upward. Drag, resize or edit it like any answer. It's included in the PNG.
 - Delete a question with ×. **Ask again** retries one that failed.
 - **Each question counts as 1 page** toward the daily limit, since it uses the free AI the same way.
@@ -170,7 +169,7 @@ Under every page there's an **Ask about this page** box.
 |---|---|
 | `APP_PASSWORD` | Unlocks. Any number of devices can use the app at once. |
 | Wrong password | "Wrong password." after ~1.2 s delay. |
-| `KILL_PASSWORD` | Wipes the app and shows a fake **"Internal Server Error"** page. |
+| `KILL_PASSWORD` | Wipes **everything, on every device**, and shows a fake **"Internal Server Error"** page. |
 
 - Passwords are **encrypted Cloudflare secrets**. They are not in the HTML, the JavaScript or this repo.
 - The server checks the password on **every** AI request, not just at unlock. Skipping the lock screen gets nothing.
@@ -180,14 +179,14 @@ Under every page there's an **Ask about this page** box.
 
 ### Kill password: what's deleted
 
-- **all saved pages**: images, answers, edits and questions (IndexedDB)
-- everything in memory, plus saved settings and instructions (`localStorage`, `sessionStorage`)
-- site caches and service workers for this site
-- **on the server:** every queued page and uncollected result
+Typing the kill password on **any** device wipes **everywhere**:
 
-With several devices: the kill password wipes the device it's typed on, plus the server queue (everyone's pages still being filled). Pages already saved on other devices stay there. Use the kill password on each device to wipe it.
+- **On the server:** every page, image, answer, edit and question, plus everything still being filled. Nothing is left.
+- **The device it's typed on:** everything in memory, saved settings and instructions (`localStorage`, `sessionStorage`), site caches and service workers. Then it shows the fake error.
+- **Every other device that has the app open:** within about 3 seconds it notices, wipes itself the same way, and shows the same fake error.
+- **Devices that were closed:** next time they open and unlock, they clear their saved settings and instructions. There are no pages left to show.
 
-It responds with the same delay as a wrong guess. **It can't delete:** PNGs already in your Downloads folder, your browser history, or Cloudflare's request logs.
+It responds with the same delay as a wrong guess. **It can't delete:** PNGs already in someone's Downloads folder, browser history, or Cloudflare's request logs.
 
 ### Daily page limit
 
@@ -195,7 +194,7 @@ Default **20 pages per day**, resetting at **00:00 UTC** (the same time as the f
 
 ### Auto-lock
 
-The app locks itself after **5 minutes** with no activity, or when you come back after **more than 60 seconds** in another tab or app. Your pages are **kept but hidden** until you enter the password again. Pages already being filled finish in the background. **Lock** in the top bar does the same instantly. Reloading the page clears everything. Change the idle time with `IDLE_LOCK_MINUTES` (`0` = off).
+The app locks itself after **5 minutes** with no activity, or when you come back after **more than 60 seconds** in another tab or app. Your pages are **hidden** until you enter the password again. Nothing is lost, and pages already being filled finish in the background. **Lock** in the top bar does the same instantly. Change the idle time with `IDLE_LOCK_MINUTES` (`0` = off).
 
 ### Max pages per upload
 
@@ -287,7 +286,7 @@ npm run dev
 npm test
 ```
 
-There are 21 tests. They cover: the password and kill flows; the password check on every request; the **background queue** (filled with no browser connected, collected later, deleted after collection, no double charge on resend, stuck jobs retried, 24-hour cleanup, kill deletes queued pages); Workers AI and Ollama responses; coordinate scale detection; the JSON-mode retry; the daily-allowance message and refund; bad AI output; earlier-page context; **ask about this page** (with Workers AI and Ollama, and validation); several devices at once; the daily cap; and the idle and upload settings.
+There are 25 tests. They cover: the password and kill flows; the password check on every request; **shared pages** (a page added on one device appears on others with its image, sync sends only changes, edits and deletions reach other devices, Remove all, no duplicate on re-upload); the **background queue** (filled with no device connected, re-run, stuck pages retried, a page deleted mid-fill isn't brought back); **linked pages** run in order by the server with earlier-page context; the **kill password wiping everything and telling every device**; **ask about this page** (Workers AI, Ollama, validation); input validation; Workers AI and Ollama responses; coordinate scale detection; the JSON-mode retry; the daily-allowance message and refund; bad AI output; the daily cap; and the idle and upload settings.
 
 **Deploy from your computer** (instead of Git):
 
@@ -304,16 +303,15 @@ public/               the website (served as static assets)
   index.html          lock screen, upload panel, editor template
   styles.css          layout, light/dark, lock screen
   app.js              unlock / kill wipe / auto-lock, usage counter,
-                      saved pages (IndexedDB), job submit + polling + resume,
-                      linked multi-page runs, ask about this page,
+                      upload + sync with the server, ask about this page,
                       canvas editor, PNG export
 src/                  the Worker (server side)
   worker.js           entry point: routes /api/*, serves public/
   unlock.js           POST /api/unlock
-  fill.js             POST /api/fill: checks, then queues a page or a question
-  job.js              POST /api/job: status / result / delete of a queued job
+  pages.js            POST /api/pages: sync, add, edit, re-run, ask, delete (checks every input)
   ai.js               the AI step: Workers AI or Ollama, prompts, answer clean-up
-  guard.js            Durable Object: background queue, daily cap
+  guard.js            Durable Object: stored pages, background queue, linked-page order,
+                      daily cap, wipe counter
   auth.js             constant-time password checks
 test/fill.test.js     automated tests
 wrangler.toml         Worker config: assets, AI, Durable Object
@@ -334,6 +332,6 @@ wrangler.toml         Worker config: assets, AI, Durable Object
 | Badge says **AI not connected** | The `[ai]` binding is missing. Check `wrangler.toml` and redeploy. |
 | "The AI didn't return usable answers" | **Re-run**. Use a sharper, flatter photo, one page per image. |
 | Answers in the wrong spot | Drag or resize them. **Re-run** sometimes places them better. |
-| A page says its result expired | It wasn't collected within 24 hours. Press **Re-run**. |
-| Pages missing on another device or browser | Saved pages live only in the browser that made them. |
+| A page says "Couldn't upload this page" | The app was closed or went offline during the upload. Add it again. |
+| A page doesn't show on another device yet | Wait a few seconds (devices check every 3 s), or reload. |
 | Secrets disappear after a Git deploy | Re-add them as **Secrets** (not Text) in the dashboard, and keep them out of `wrangler.toml`. |
