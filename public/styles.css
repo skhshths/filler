@@ -108,5 +108,15 @@ input[type=color] { width: 32px; height: 26px; padding: 0; border: 1px solid var
 .lock-msg { min-height: 1.2em; margin: 0; color: var(--danger); font-size: .85rem; text-align: center; }
 .shake { animation: shake .35s; }
 @keyframes shake { 25% { transform: translateX(-8px); } 50% { transform: translateX(8px); } 75% { transform: translateX(-4px); } }
-.lock-btn { margin-left: auto; }
+.usage { margin-left: auto; font-size: .8rem; color: var(--muted); border: 1px solid var(--line); border-radius: 99px; padding: 2px 10px; }
+.usage.low { color: var(--danger); border-color: var(--danger); }
+.usage[hidden] { display: none; }
+.usage[hidden] + .lock-btn { margin-left: auto; }
+.lock-msg.info { color: var(--muted); }
+.queue-msg { margin: 0; font-size: .8rem; color: var(--danger); }
+.queue-msg[hidden] { display: none; }
 .overlay[hidden], .notes[hidden] { display: none; }
+.queue .thumb .num { position: absolute; left: 3px; bottom: 3px; background: rgba(0,0,0,.65); color: #fff; font-size: .7rem; padding: 0 5px; border-radius: 4px; }
+.check.linked { align-items: flex-start; font-size: .8rem; line-height: 1.35; }
+.check.linked[hidden] { display: none; }
+.check.linked input { margin-top: 2px; }

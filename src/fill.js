@@ -1,5 +1,6 @@
-// Cloudflare Pages Function: POST /api/fill
-// Body (JSON): { image: <base64 JPEG>, instructions?: string }
+// POST /api/fill (routed from src/worker.js)
+// Body (JSON): { image: <base64 JPEG>, instructions?: string,
+//               previousPages?: [{ page, context, answers: [{ question, answer }] }] }
 // Header: x-app-password: <APP_PASSWORD>
 //
 // AI providers (both free):
@@ -10,13 +11,14 @@
 //
 // Environment (Cloudflare dashboard → Settings → Variables and Secrets):
 //   APP_PASSWORD     (secret, required)
-//   KILL_PASSWORD    (secret, optional) see lib/auth.js
+//   KILL_PASSWORD    (secret, optional) see src/auth.js
 //   AI_MODEL         (optional) Workers AI model, default @cf/meta/llama-4-scout-17b-16e-instruct
 //   OLLAMA_URL       (optional) use Ollama instead of Workers AI
 //   OLLAMA_MODEL     (optional) default qwen2.5vl:7b
 //   MOCK             (optional) "1" returns sample answers without calling any AI
 
-import { checkPassword, json, penalty } from "../../lib/auth.js";
+import { checkPassword, json, penalty } from "./auth.js";
+import { guard } from "./guard.js";
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_WORKERS_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
@@ -28,6 +30,7 @@ const SCHEMA = {
   properties: {
     page_description: { type: "string" },
     notes: { type: "string" },
+    page_context: { type: "string" },
     answers: {
       type: "array",
       items: {
@@ -46,7 +49,7 @@ const SCHEMA = {
       },
     },
   },
-  required: ["page_description", "notes", "answers"],
+  required: ["page_description", "notes", "page_context", "answers"],
 };
 
 function systemPrompt() {
@@ -71,8 +74,12 @@ Answer rules:
 - Leave out personal details you cannot know (name, birthday, signature) unless the user's instructions give them; mention skipped items in "notes". For a date field use ${today}.
 - One entry per answer location; parts a, b, c get separate entries. Reading order.
 
+Also write "page_context": a short summary (max ~1200 characters) of anything on this page that LATER pages might need, such as a reading passage or story (key facts, names, events), table or chart data, definitions, word banks, and your key answers. Use "" if nothing.
+
+If earlier pages of the same worksheet are given as text, use them for questions that refer back to them, and keep your answers consistent with the earlier answers.
+
 Reply with ONLY a JSON object, no other text, in exactly this shape:
-{"page_description": "one sentence", "notes": "", "answers": [{"question": "1. ...", "answer": "...", "kind": "text", "x": 0, "y": 0, "width": 0, "height": 0, "confidence": "high"}]}`;
+{"page_description": "one sentence", "notes": "", "page_context": "", "answers": [{"question": "1. ...", "answer": "...", "kind": "text", "x": 0, "y": 0, "width": 0, "height": 0, "confidence": "high"}]}`;
 }
 
 // ---------- Parsing / validation ----------
@@ -115,6 +122,7 @@ function normalize(data) {
   return {
     page_description: String(data?.page_description ?? ""),
     notes: String(data?.notes ?? ""),
+    page_context: String(data?.page_context ?? "").slice(0, 2000),
     answers,
   };
 }
@@ -183,6 +191,7 @@ function mockResult() {
   return {
     page_description: "Sample answers (MOCK=1, no AI was called)",
     notes: "Mock mode is on, so these are placeholder answers to try the editor with.",
+    page_context: "Mock summary of this page.",
     answers: [
       { question: "1. What is 7 × 8?", answer: "56", kind: "text", confidence: "high", x: 0.55, y: 0.18, w: 0.25, h: 0.04 },
       { question: "2. Capital of France", answer: "Paris", kind: "text", confidence: "high", x: 0.55, y: 0.28, w: 0.3, h: 0.04 },
@@ -191,6 +200,24 @@ function mockResult() {
       { question: "5. Circle the noun", answer: "dog", kind: "circle", confidence: "low", x: 0.5, y: 0.75, w: 0.08, h: 0.035 },
     ],
   };
+}
+
+// Earlier pages of a linked batch, sent by the browser as text (no images).
+const MAX_PREVIOUS_CHARS = 8000;
+function formatPreviousPages(list) {
+  if (!Array.isArray(list) || !list.length) return "";
+  const parts = [];
+  for (const p of list.slice(-10)) {
+    const n = Number.isFinite(+p?.page) ? +p.page : "?";
+    const lines = [`--- Page ${n} ---`];
+    if (p?.context) lines.push(`Summary: ${String(p.context).slice(0, 2000)}`);
+    const answers = Array.isArray(p?.answers) ? p.answers.slice(0, 60) : [];
+    for (const a of answers) lines.push(`Q: ${String(a?.question ?? "").slice(0, 200)} → A: ${String(a?.answer ?? "").slice(0, 400)}`);
+    parts.push(lines.join("\n"));
+  }
+  let text = parts.join("\n");
+  if (text.length > MAX_PREVIOUS_CHARS) text = "…" + text.slice(-MAX_PREVIOUS_CHARS);
+  return `\n\nEARLIER PAGES of this same worksheet (already answered; use them for questions that refer back):\n${text}`;
 }
 
 // ---------- Handler ----------
@@ -202,17 +229,43 @@ export async function onRequestPost({ request, env }) {
   }
 
   const body = await request.json().catch(() => null);
-  const { image, instructions } = body ?? {};
+  const { image, instructions, previousPages } = body ?? {};
   if (typeof image !== "string" || !image) return json({ error: "Missing image." }, 400);
   if (image.length * 0.75 > MAX_IMAGE_BYTES) return json({ error: "Image is too large (over 8 MB)." }, 413);
 
+  // Daily page cap + one-device rule (see guard.js). Reserve a page now;
+  // give it back if filling fails.
+  const device = request.headers.get("x-device-id") || "";
+  const slot = await guard(env, "reserve", device);
+  if (!slot.ok && slot.reason === "other-device") {
+    return json({ error: "This app is being used on another device." }, 423);
+  }
+  if (!slot.ok && slot.reason === "limit") {
+    return json({ error: `Daily limit reached (${slot.limit} pages). It resets at 00:00 UTC.`, ...usage(slot) }, 429);
+  }
+  if (!slot.ok) return json({ error: "Couldn't check today's page limit." }, 500);
+
+  const res = await fillPage(env, image, instructions, previousPages);
+  if (res.status === 200) {
+    const result = await res.json();
+    return json({ ...result, ...usage(slot) });
+  }
+  const back = await guard(env, "refund", device).catch(() => slot);
+  const failure = await res.json();
+  return json({ ...failure, ...usage(back) }, res.status);
+}
+
+const usage = (g) => ({ used: g.used, limit: g.limit, remaining: g.remaining });
+
+async function fillPage(env, image, instructions, previousPages) {
   if (env.MOCK === "1") return json(mockResult());
 
   const userText =
     "Fill out this page. Reply with only the JSON object." +
     (typeof instructions === "string" && instructions.trim()
       ? `\n\nInstructions from the user (follow them; they may include personal details to fill in):\n${instructions.trim().slice(0, 2000)}`
-      : "");
+      : "") +
+    formatPreviousPages(previousPages);
 
   try {
     const { raw, model } = env.OLLAMA_URL

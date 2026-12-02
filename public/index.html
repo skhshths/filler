@@ -25,6 +25,7 @@
     <h1>Page Filler</h1>
     <p class="tag">Upload a page with questions. AI answers them and types the answers where they go.</p>
     <span id="modeBadge" class="badge" hidden>Mock mode</span>
+    <span id="usage" class="usage" hidden></span>
     <button id="lockBtn" class="button secondary small lock-btn" type="button">Lock</button>
   </header>
 
@@ -41,6 +42,11 @@
       </label>
 
       <div id="queue" class="queue"></div>
+      <p id="queueMsg" class="queue-msg" hidden></p>
+      <label class="check linked" hidden>
+        <input id="linkedPages" type="checkbox" checked />
+        <span>Pages are connected (later pages can use earlier ones, e.g. a reading passage on page 1). Runs in the order shown.</span>
+      </label>
 
       <label class="field">
         <span>Instructions (optional)</span>

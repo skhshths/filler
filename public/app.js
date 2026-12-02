@@ -17,6 +17,7 @@ const els = {
   font: $("#fontSelect"),
   ink: $("#inkColor"),
   showBoxes: $("#showBoxes"),
+  linked: $("#linkedPages"),
   fillBtn: $("#fillBtn"),
   downloadAll: $("#downloadAll"),
   pages: $("#pages"),
@@ -28,6 +29,8 @@ const els = {
 const queue = [];   // { id, file, url }
 const pages = [];   // page state objects
 let nextId = 1;
+let nextBatch = 1;
+const MAX_CONTEXT_CHARS = 6000; // earlier-page context sent with each page
 
 // ---------- Preferences (per browser, optional) ----------
 const prefs = {
@@ -35,10 +38,23 @@ const prefs = {
   set(k, v) { try { localStorage.setItem("pf." + k, v); } catch { /* ignore */ } },
 };
 
+// ---------- Device ID (for the one-device rule) ----------
+// A random ID for this browser. The kill password deletes it along with
+// everything else, and the server frees the device lock at the same time.
+const deviceId = (() => {
+  try {
+    let id = localStorage.getItem("pf.device");
+    if (!id) { id = crypto.randomUUID(); localStorage.setItem("pf.device", id); }
+    return id;
+  } catch { return crypto.randomUUID(); }
+})();
+
 // ---------- Lock screen ----------
 // The password is checked by the server (Cloudflare secret), never here.
 // It is kept only in memory, so reloading the page locks the app again.
 let appPassword = "";
+let limits = { idleMinutes: 5, maxPagesPerUpload: 5 };
+let unlockWaiters = [];
 const lockForm = $("#lockForm");
 const pwInput = $("#pw");
 const lockMsg = $("#lockMsg");
@@ -53,7 +69,7 @@ lockForm.onsubmit = async (e) => {
   try {
     res = await fetch("/api/unlock", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-device-id": deviceId },
       body: JSON.stringify({ password }),
     });
     data = await res.json().catch(() => ({}));
@@ -67,24 +83,81 @@ lockForm.onsubmit = async (e) => {
   if (res?.ok && data.ok) return unlock(password, data);
 
   lockMsg.textContent = data.error || "Wrong password.";
+  lockMsg.classList.toggle("info", Boolean(data.released));
   lockForm.classList.remove("shake");
   void lockForm.offsetWidth;
   lockForm.classList.add("shake");
   pwInput.focus();
 };
 
+let prefsLoaded = false;
 function unlock(password, info) {
   appPassword = password;
+  limits = { idleMinutes: info.idleMinutes ?? 5, maxPagesPerUpload: info.maxPagesPerUpload ?? 5 };
   $("#lock").hidden = true;
   $("#app").hidden = false;
-  els.font.value = prefs.get("font", els.font.value);
-  els.ink.value = prefs.get("ink", els.ink.value);
-  els.instructions.value = prefs.get("instructions", "");
+  lockMsg.textContent = "";
+  if (!prefsLoaded) {
+    prefsLoaded = true;
+    els.font.value = prefs.get("font", els.font.value);
+    els.ink.value = prefs.get("ink", els.ink.value);
+    els.instructions.value = prefs.get("instructions", "");
+  }
+  els.modeBadge.hidden = true;
   if (info.mock) { els.modeBadge.hidden = false; els.modeBadge.textContent = "Mock mode: sample answers"; }
   else if (!info.aiConfigured) { els.modeBadge.hidden = false; els.modeBadge.textContent = "AI not connected"; }
+  updateUsage(info);
+  renderQueue();
+  touch();
+  unlockWaiters.forEach((resolve) => resolve());
+  unlockWaiters = [];
 }
 
-$("#lockBtn").onclick = () => location.reload();
+// Lock without losing work: pages stay in memory but are hidden until the
+// password is entered again. (Reloading the page clears everything.)
+function softLock(reason = "") {
+  if (!appPassword) return;
+  appPassword = "";
+  $("#app").hidden = true;
+  $("#lock").hidden = false;
+  lockMsg.classList.add("info");
+  lockMsg.textContent = reason;
+  pwInput.value = "";
+  pwInput.focus();
+}
+
+// Wait until unlocked (used by page fills that were running when it locked).
+const waitUnlocked = () => (appPassword ? Promise.resolve() : new Promise((r) => unlockWaiters.push(r)));
+
+$("#lockBtn").onclick = () => softLock("Locked.");
+
+// ---------- Auto-lock when idle or away ----------
+const AWAY_LOCK_SECONDS = 60;
+let lastActive = Date.now();
+let hiddenAt = 0;
+function touch() { lastActive = Date.now(); }
+["pointerdown", "keydown", "wheel", "touchstart", "input"].forEach((t) => window.addEventListener(t, touch, { passive: true }));
+setInterval(() => {
+  if (appPassword && limits.idleMinutes > 0 && Date.now() - lastActive > limits.idleMinutes * 60_000) {
+    softLock("Locked after inactivity.");
+  }
+}, 10_000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (hiddenAt && Date.now() - hiddenAt > AWAY_LOCK_SECONDS * 1000) softLock("Locked while you were away.");
+  hiddenAt = 0;
+  touch();
+});
+
+// ---------- Daily usage ----------
+function updateUsage(u) {
+  const el = $("#usage");
+  if (!u || u.limit == null) return;
+  if (!u.limit) { el.hidden = true; return; }
+  el.hidden = false;
+  el.textContent = `${u.remaining} of ${u.limit} pages left today`;
+  el.classList.toggle("low", u.remaining <= Math.max(1, Math.floor(u.limit / 5)));
+}
 
 // Kill password: delete everything this app holds in the browser, then show
 // what looks like an ordinary server error page.
@@ -115,11 +188,17 @@ async function selfDestruct() {
 
 // ---------- Upload queue ----------
 function addFiles(fileList) {
+  const max = limits.maxPagesPerUpload;
+  let skipped = 0;
   for (const file of fileList) {
     if (!file.type.startsWith("image/")) continue;
+    if (max > 0 && queue.length >= max) { skipped++; continue; }
     queue.push({ id: nextId++, file, url: URL.createObjectURL(file) });
   }
   renderQueue();
+  const msg = $("#queueMsg");
+  msg.hidden = !skipped;
+  msg.textContent = skipped ? `Max ${max} pages per upload. ${skipped} page${skipped > 1 ? "s were" : " was"} not added.` : "";
 }
 
 function renderQueue() {
@@ -127,7 +206,7 @@ function renderQueue() {
   for (const item of queue) {
     const div = document.createElement("div");
     div.className = "thumb";
-    div.innerHTML = `<img alt=""><button title="Remove" aria-label="Remove">×</button>`;
+    div.innerHTML = `<img alt=""><span class="num">${queue.indexOf(item) + 1}</span><button title="Remove" aria-label="Remove">×</button>`;
     div.querySelector("img").src = item.url;
     div.querySelector("button").onclick = (e) => {
       e.preventDefault();
@@ -138,6 +217,7 @@ function renderQueue() {
     els.queue.append(div);
   }
   els.fillBtn.disabled = queue.length === 0;
+  els.linked.closest("label").hidden = queue.length < 2;
   els.fillBtn.textContent = queue.length > 1 ? `Fill ${queue.length} pages` : "Fill page";
 }
 
@@ -148,6 +228,7 @@ els.drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key ===
 ["dragleave", "drop"].forEach((t) => els.drop.addEventListener(t, () => els.drop.classList.remove("over")));
 els.drop.addEventListener("drop", (e) => { e.preventDefault(); addFiles(e.dataTransfer.files); });
 window.addEventListener("paste", (e) => {
+  if (!appPassword) return;
   const files = [...(e.clipboardData?.files || [])];
   if (files.length) addFiles(files);
 });
@@ -186,10 +267,18 @@ function canvasToBase64Jpeg(c) {
 // ---------- Filling ----------
 els.fillBtn.onclick = async () => {
   const items = queue.splice(0, queue.length);
+  const linked = items.length > 1 && els.linked.checked;
   renderQueue();
   els.empty.hidden = true;
-  // Run up to 2 pages at a time.
-  const work = items.map((item) => createPage(item));
+  const batch = nextBatch++;
+  const work = items.map((item, i) => createPage(item, linked ? { batch, index: i } : null));
+
+  if (linked) {
+    // Linked pages run in order so each page can use what came before it.
+    for (const page of work) await runFill(page);
+    return;
+  }
+  // Independent pages: up to 2 at a time.
   const running = new Set();
   for (const page of work) {
     const p = runFill(page).finally(() => running.delete(p));
@@ -199,7 +288,7 @@ els.fillBtn.onclick = async () => {
   await Promise.all(running);
 };
 
-function createPage(item) {
+function createPage(item, link) {
   const node = els.tpl.content.firstElementChild.cloneNode(true);
   const page = {
     id: item.id,
@@ -213,8 +302,10 @@ function createPage(item) {
     img: null,
     answers: [],
     selected: -1,
+    link,          // { batch, index } when pages share context, else null
+    context: "",   // the AI's summary of this page, passed to later pages
   };
-  $(".page-title", node).textContent = page.name;
+  $(".page-title", node).textContent = link ? `Page ${link.index + 1} · ${page.name}` : page.name;
   $(".retry", node).onclick = () => runFill(page);
   $(".download", node).onclick = () => downloadPage(page);
   $(".add", node).onclick = () => addAnswer(page, { x: 0.1, y: 0.1, w: 0.3, h: 0.04 });
@@ -222,6 +313,23 @@ function createPage(item) {
   els.pages.append(node);
   pages.push(page);
   return page;
+}
+
+// Summaries and current answers of earlier pages in the same linked batch.
+// Uses the answers as they are now, so your edits carry forward.
+function previousPagesFor(page) {
+  if (!page.link) return [];
+  const earlier = pages
+    .filter((p) => p.link && p.link.batch === page.link.batch && p.link.index < page.link.index && (p.context || p.answers.length))
+    .sort((a, b) => a.link.index - b.link.index)
+    .map((p) => ({
+      page: p.link.index + 1,
+      context: p.context,
+      answers: p.answers.filter((a) => a.answer.trim()).map((a) => ({ question: a.question, answer: a.answer })),
+    }));
+  // Keep the most recent pages if it gets long.
+  while (earlier.length > 1 && JSON.stringify(earlier).length > MAX_CONTEXT_CHARS) earlier.shift();
+  return earlier;
 }
 
 async function runFill(page) {
@@ -239,20 +347,24 @@ async function runFill(page) {
     redraw(page);
 
     const send = scaledCanvas(page.img, SEND_MAX_SIDE);
+    await waitUnlocked();
     const res = await fetch("/api/fill", {
       method: "POST",
-      headers: { "content-type": "application/json", "x-app-password": appPassword },
+      headers: { "content-type": "application/json", "x-app-password": appPassword, "x-device-id": deviceId },
       body: JSON.stringify({
         image: canvasToBase64Jpeg(send),
         width: send.width,
         height: send.height,
         instructions: els.instructions.value,
+        previousPages: previousPagesFor(page),
       }),
     });
     const data = await res.json().catch(() => ({ error: `Server error (${res.status}).` }));
+    updateUsage(data);
     if (!res.ok) throw new Error(data.error || `Server error (${res.status}).`);
 
     page.answers = data.answers;
+    page.context = data.page_context || "";
     page.selected = -1;
     $(".page-desc", page.node).textContent = data.page_description || "";
     page.notes.hidden = !data.notes;
